@@ -206,9 +206,9 @@ svg text { fill: var(--ink-2); font: 12px var(--body); }
     document.getElementById("road-sub").textContent = t.name;
     const st = [
       ["Make playoffs", t.p_playoffs, `Top-8 finish · ${t.exp_wins} projected wins`],
-      ["Reach semifinal", t.p_semis, `Wins the ${WKS[0]} quarterfinal ${pct(t.p_semis / t.p_playoffs)} of the time`],
-      ["Reach final", t.p_final, `Wins the ${WKS[1]} semifinal ${pct(t.p_final / t.p_semis)}`],
-      ["Win the title", t.p_1st, `Wins the ${WKS[2]} final ${pct(t.p_1st / t.p_final)}`],
+      ["Reach semifinal", t.p_semis, `Wins the ${WKS[0]} quarterfinal ${t.p_playoffs > 0 ? pct(t.p_semis / t.p_playoffs) : "—"} of the time`],
+      ["Reach final", t.p_final, `Wins the ${WKS[1]} semifinal ${t.p_semis > 0 ? pct(t.p_final / t.p_semis) : "—"}`],
+      ["Win the title", t.p_1st, `Wins the ${WKS[2]} final ${t.p_final > 0 ? pct(t.p_1st / t.p_final) : "—"}`],
     ];
     document.getElementById("road").innerHTML = st.map(([k, p, c]) =>
       `<div class="stage"><span class="k">${k}</span><span class="v">${pct(p, k === "Win the title" ? 1 : 0)}</span><span class="c">${c}</span><span class="meter"><i style="width:${(100 * p).toFixed(1)}%"></i></span></div>`).join("");

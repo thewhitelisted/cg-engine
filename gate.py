@@ -16,8 +16,9 @@ BEFORE, AFTER = timedelta(minutes=30), timedelta(hours=3)
 
 
 def tipoffs(day):
-    url = ("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=" + day.strftime("%Y%m%d"))
-    with urllib.request.urlopen(url, timeout=20) as r:
+    url = ("https://site.web.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=" + day.strftime("%Y%m%d"))
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
         events = json.load(r).get("events", [])
     return [datetime.fromisoformat(e["date"].replace("Z", "+00:00")).astimezone(ET) for e in events]
 

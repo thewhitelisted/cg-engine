@@ -23,23 +23,35 @@ from draft import LIVE_CONFIG
 
 M.set_kappa(LIVE_CONFIG["kappa"])
 K_GAMES = json.loads((M.DATA / "inseason_K.json").read_text())
+# Shooting efficiency stabilizes far more slowly than shot volume (K_GAMES["fga"]=6.7, "fta"=12.8).
+# Beta-binomial prior attempts (empirical NBA stabilization: ~400 FGA, ~160 FTA).
+PCT_PRIOR_ATT = {"fgx": 400.0, "ftx": 160.0}
 PRE_TRADE_W = 0.2
 
 
 def first_post_trade(days, sched):
     """Index of a player's first game with their current NBA team (0 = never traded), from team schedules.
-    days: the player's game days in order; sched: {team: set of that team's game days}. As validated (R5): the old
-    team has the longest prefix, the new team the longest suffix, shared ambiguous days go to the old team; with
-    more than two teams, everything before the final team's run counts as pre-trade."""
-    if any(all(d in s for d in days) for s in sched.values()):
+    days: the player's game days in order; sched: {team: set of that team's game days}. Unscheduled days
+    (e.g. NBA Cup knockout / makeup games not yet in schedule CSV) are ignored so they never falsely flag
+    untraded players as mid-season trades."""
+    if not days or not sched:
         return 0
-    pre = {t: next((i for i, d in enumerate(days) if d not in s), len(days)) for t, s in sched.items()}
-    suf = {t: next((i for i, d in enumerate(reversed(days)) if d not in s), len(days)) for t, s in sched.items()}
+    all_sched = set().union(*sched.values())
+    known = [(i, d) for i, d in enumerate(days) if d in all_sched]
+    if not known:
+        return 0
+    kdays = [d for _, d in known]
+    if any(all(d in s for d in kdays) for s in sched.values()):
+        return 0
+    pre = {t: next((i for i, d in enumerate(kdays) if d not in s), len(kdays)) for t, s in sched.items()}
+    suf = {t: next((i for i, d in enumerate(reversed(kdays)) if d not in s), len(kdays)) for t, s in sched.items()}
     A = max(pre, key=pre.get)
     B = max((t for t in suf if t != A), key=suf.get)
-    if pre[A] + suf[B] >= len(days):
-        return pre[A]
-    return len(days) - max(suf.values())
+    if pre[A] + suf[B] >= len(kdays):
+        idx = pre[A]
+    else:
+        idx = len(kdays) - max(suf.values())
+    return known[idx][0] if 0 < idx < len(known) else 0
 
 
 def game_weights(g, schedule):
@@ -75,12 +87,12 @@ def updated_rates(season, g=None):
         tot = df["id"].map(td[(k, "sum")]).fillna(0).to_numpy()
         Kk = K_GAMES[k]
         mu[:, M.SK[k]] = (Kk * mu[:, M.SK[k]] + tot) / (Kk + n)
-    # FG%/FT%: shrink the percentage toward the projection with the attempt-volume K
+    # FG%/FT%: shrink efficiency toward the projection with shooting-efficiency prior attempts (not shot-volume K)
     for x, a, made, lg in (("fgx", "fga", "fgm", M.LG_FG), ("ftx", "fta", "ftm", M.LG_FT)):
         proj_pct = (df[made] / df[a].clip(lower=0.1)).to_numpy()
         att = df["id"].map(td[(a, "sum")]).fillna(0).to_numpy()
         mk = df["id"].map(td[(made, "sum")]).fillna(0).to_numpy()
-        prior_att = K_GAMES[a] * df[a].to_numpy()
+        prior_att = PCT_PRIOR_ATT[x]
         pct = (prior_att * proj_pct + mk) / np.maximum(prior_att + att, 1e-6)
         mu[:, M.SK[x]] = mu[:, M.SK[a]] * (pct - lg)
     return mu, n

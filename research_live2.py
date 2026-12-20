@@ -142,9 +142,15 @@ def remaining(d, T, cols, upto, rng, model, p11=None, S=None):
 def outcome(ta, tb):
     o = []
     for x, a_ in (("fgx", "fga"), ("ftx", "fta")):
-        o.append(float(ta[M.SK[x]] / ta[M.SK[a_]] > tb[M.SK[x]] / tb[M.SK[a_]]))
+        ra = ta[M.SK[x]] / max(ta[M.SK[a_]], 1e-9)
+        rb = tb[M.SK[x]] / max(tb[M.SK[a_]], 1e-9)
+        o.append(1.0 if ra > rb else (0.5 if ra == rb else 0.0))
     for s in CAT_STATS:
-        o.append(float(ta[M.SK[s]] < tb[M.SK[s]]) if s == "tov" else float(ta[M.SK[s]] > tb[M.SK[s]]))
+        a, b = ta[M.SK[s]], tb[M.SK[s]]
+        if s == "tov":
+            o.append(1.0 if a < b else (0.5 if a == b else 0.0))
+        else:
+            o.append(1.0 if a > b else (0.5 if a == b else 0.0))
     return np.array(o)
 
 
@@ -161,7 +167,7 @@ def cases(d, models, p11=None, S=None, days=range(0, 7)):
             if ta[M.SK["fga"]] == 0 or tb[M.SK["fga"]] == 0:
                 continue
             obs = outcome(ta, tb)
-            y = float(obs.sum() > (1 - obs).sum())
+            y = 1.0 if obs.sum() > 4.5 else (0.5 if obs.sum() == 4.5 else 0.0)
             for day in days:
                 rec = {"day": day, "y": y, "obs": obs}
                 for model in models:

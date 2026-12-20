@@ -94,6 +94,44 @@ def fetch_schedule(season: int) -> pd.DataFrame:
     return sched, pd.DataFrame(teams)
 
 
+def fetch_schedule_tips(season: int) -> list[dict]:
+    """Raw NBA game records with UTC tip timestamps and official-status flags from proTeamSchedules_wl."""
+    r = requests.get(BASE.format(season=season), params={"view": "proTeamSchedules_wl"}, timeout=30)
+    r.raise_for_status()
+    js = r.json()
+    abbrevs = {int(t["id"]): t.get("abbrev", "") for t in js["settings"]["proTeams"]}
+    seen, out = set(), []
+    for t in js["settings"]["proTeams"]:
+        for period, games in (t.get("proGamesByScoringPeriod") or {}).items():
+            for g in games:
+                gid = g["id"]
+                if gid in seen:
+                    continue
+                seen.add(gid)
+                h, a = int(g["homeProTeamId"]), int(g["awayProTeamId"])
+                out.append({
+                    "game_id": gid, "scoring_period": int(period),
+                    "tip_utc": pd.Timestamp(g["date"], unit="ms", tz="UTC"),
+                    "home": h, "away": a, "home_abbrev": abbrevs.get(h, ""), "away_abbrev": abbrevs.get(a, ""),
+                    "stats_official": bool(g.get("statsOfficial")),
+                    "valid_for_locking": bool(g.get("validForLocking", True)),
+                })
+    return out
+
+
+def refresh_schedule(season: int = 2027, data_dir: Path = DATA) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Fetch and atomically write data/schedule_{season}.csv and data/teams.csv."""
+    import os
+    sched, teams = fetch_schedule(season)
+    if len(sched) < 1000:
+        raise RuntimeError(f"schedule refresh returned unexpectedly few rows ({len(sched)})")
+    for path, df in ((data_dir / f"schedule_{season}.csv", sched), (data_dir / "teams.csv", teams)):
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        df.to_csv(tmp, index=False)
+        os.replace(tmp, path)
+    return sched, teams
+
+
 def main(seasons=(2027, 2026, 2025)):
     DATA.mkdir(exist_ok=True)
     for season in seasons:
@@ -110,8 +148,43 @@ if __name__ == "__main__":
     main(tuple(int(s) for s in sys.argv[1:]) or (2027, 2026, 2025))
 
 
-def fetch_gamelogs(season: int, limit: int = 600) -> pd.DataFrame:
-    """Per-game box scores (statSplitTypeId 5) for the top `limit` players of `season`."""
+def fetch_players_by_id(season: int, ids) -> list[dict]:
+    """ESPN's public player records for these ids (U1). No limit: ESPN rejects filterIds sent with one."""
+    flt = {
+        "players": {
+            "filterIds": {"value": [int(i) for i in ids]},
+            "filterStatsForSourceIds": {"value": [0, 1]},
+            "filterStatsForSplitTypeIds": {"value": [0]},
+        }
+    }
+    r = requests.get(
+        BASE.format(season=season) + "/segments/0/leaguedefaults/3",
+        params={"view": "kona_player_info"},
+        headers={"X-Fantasy-Filter": json.dumps(flt)},
+        timeout=60,
+    )
+    r.raise_for_status()
+    return r.json()["players"]
+
+
+def _parse_gamelogs(players: list[dict], season: int) -> list[dict]:
+    rows = []
+    for p in players:
+        pl = p["player"]
+        for s in pl.get("stats", []):
+            st = s.get("stats") or {}
+            # the endpoint also serves last season's logs until games are played: keep the requested season only
+            if s.get("statSplitTypeId") != 5 or not st or not st.get("40") or s.get("seasonId", season) != season:
+                continue
+            row = {"id": pl["id"], "name": pl["fullName"], "scoring_period": s["scoringPeriodId"]}
+            row.update({name: st.get(k, 0.0) for k, name in STAT_IDS.items() if k != "42"})
+            rows.append(row)
+    return rows
+
+
+def fetch_gamelogs(season: int, limit: int = 600, extra_ids=None) -> pd.DataFrame:
+    """Per-game box scores (statSplitTypeId 5) for the top `limit` players of `season`, plus any `extra_ids`
+    (e.g. rostered players outside the preseason top `limit`)."""
     flt = {
         "players": {
             "limit": limit,
@@ -127,17 +200,27 @@ def fetch_gamelogs(season: int, limit: int = 600) -> pd.DataFrame:
         timeout=180,
     )
     r.raise_for_status()
-    rows = []
-    for p in r.json()["players"]:
-        pl = p["player"]
-        for s in pl.get("stats", []):
-            st = s.get("stats") or {}
-            # the endpoint also serves last season's logs until games are played: keep the requested season only
-            if s.get("statSplitTypeId") != 5 or not st or not st.get("40") or s.get("seasonId", season) != season:
-                continue
-            row = {"id": pl["id"], "name": pl["fullName"], "scoring_period": s["scoringPeriodId"]}
-            row.update({name: st.get(k, 0.0) for k, name in STAT_IDS.items() if k != "42"})
-            rows.append(row)
+    players = r.json()["players"]
+    rows = _parse_gamelogs(players, season)
+    if extra_ids:
+        seen = {int(p["player"]["id"]) for p in players}
+        need = sorted({int(i) for i in extra_ids} - seen)
+        if need:
+            flt_extra = {
+                "players": {
+                    "filterIds": {"value": need},
+                    "filterStatsForSourceIds": {"value": [0]},
+                    "filterStatsForSplitTypeIds": {"value": [5]},
+                }
+            }
+            re_ = requests.get(
+                BASE.format(season=season) + "/segments/0/leaguedefaults/3",
+                params={"view": "kona_player_info"},
+                headers={"X-Fantasy-Filter": json.dumps(flt_extra)},
+                timeout=60,
+            )
+            re_.raise_for_status()
+            rows.extend(_parse_gamelogs(re_.json().get("players", []), season))
     return pd.DataFrame(rows)
 
 

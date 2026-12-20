@@ -50,16 +50,33 @@ def normalize(j):
     games = [m for m in j["schedule"] if m.get("away")]
     decided = [m for m in games if m.get("winner") not in (None, "UNDECIDED")]
     periods = sorted({m["matchupPeriodId"] for m in games})
+    rs = (j.get("settings") or {}).get("rosterSettings") or {}
+    acq = (j.get("settings") or {}).get("acquisitionSettings") or {}
+    trd = (j.get("settings") or {}).get("tradeSettings") or {}
+    st = j.get("status") or {}
+    undroppable = sorted({int(e["playerId"]) for t in j["teams"] for e in t["roster"]["entries"]
+                          if e["playerPoolEntry"]["player"].get("droppable") is False})
     return {
         "generated": datetime.now(timezone.utc).isoformat(), "season": SEASON, "league_id": LEAGUE,
-        "current_period": j["status"]["currentMatchupPeriod"],
-        "position_limits": {POS[k]: v for k, v in j["settings"]["rosterSettings"]["positionLimits"].items()
+        "current_period": st["currentMatchupPeriod"],
+        "latest_scoring_period": st.get("latestScoringPeriod"),
+        "transaction_scoring_period": st.get("transactionScoringPeriod"),
+        "position_limits": {POS[k]: v for k, v in (rs.get("positionLimits") or {}).items()
                             if k in POS and v >= 0},
+        "ir_slots": int((rs.get("lineupSlotCounts") or {}).get("13", 2)),
+        "roster_lock_type": rs.get("rosterLocktimeType", "FIRSTGAME_SCORINGPERIOD"),
+        "lineup_lock_type": rs.get("lineupLocktimeType", "INDIVIDUAL_GAME"),
+        "acquisition_limit_per_day": acq.get("matchupAcquisitionLimit", 3 / 7),
+        "acquisition_per_scoring_period": bool(acq.get("matchupLimitPerScoringPeriod", True)),
+        "trade_deadline": trd.get("deadlineDate"),
+        "trade_review_hours": trd.get("revisionHours", 24),
+        "undroppable": undroppable,
         "order": j["settings"]["draftSettings"]["pickOrder"],
         "teams": [{"id": t["id"], "name": t.get("name") or f"{t.get('location', '')} {t.get('nickname', '')}".strip(),
                    "abbrev": t.get("abbrev"),
                    "record": side({"cumulativeScore": (t.get("record") or {}).get("overall") or {}}),
                    "waiver_rank": t.get("waiverRank"),
+                   "matchup_acquisitions": (t.get("transactionCounter") or {}).get("matchupAcquisitionTotals") or {},
                    "roster": [[e["playerId"], e["playerPoolEntry"]["player"]["fullName"], e["lineupSlotId"],
                                e["playerPoolEntry"]["player"].get("injuryStatus") or ""]
                               for e in t["roster"]["entries"]]} for t in j["teams"]],
@@ -81,7 +98,11 @@ def main():
     auth = json.loads(auth_file.read_text())
     r = requests.get(URL, cookies={"espn_s2": auth["espn_s2"], "SWID": auth["SWID"]}, timeout=60)
     r.raise_for_status()
-    (M.DATA / "league_2027.json").write_text(json.dumps(normalize(r.json())))
+    import os
+    out = M.DATA / "league_2027.json"
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(normalize(r.json())))
+    os.replace(tmp, out)
     print("synced", URL.split("?")[0])
 
 

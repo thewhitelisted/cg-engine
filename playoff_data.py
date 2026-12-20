@@ -37,9 +37,10 @@ def main(my_team_id=13):
     po_games = np.array([G[fr[t][fr[t] >= 0], -3:].sum(0) for t in range(12)])               # [T, 3]
     pw = out["pw_playoff"]                                                                      # [T, T, 3]
     off = ~np.eye(12, dtype=bool)
-    po_week_win = np.array([[pw[t, off[t], k].mean() for k in range(3)] for t in range(12)])
+    p_po = np.maximum(out["p_playoffs"], 1e-9)
+    po_week_win = np.array([[float(np.average(pw[t, off[t], k], weights=p_po[off[t]])) for k in range(3)] for t in range(12)])
     po_cats = M.Evaluator.cat_probs(mW[:, :, None, -3:], vW[:, :, None, -3:], mW[:, None, :, -3:], vW[:, None, :, -3:]).mean(0)
-    po_cat_win = np.array([po_cats[t][off[t]].mean((0, 1)) for t in range(12)])                # [T, 9] over weeks
+    po_cat_win = np.array([np.average(po_cats[t][off[t]].mean(1), axis=0, weights=p_po[off[t]]) for t in range(12)])
     teams = []
     for t in range(12):
         def opp_list(rnd):

@@ -34,6 +34,7 @@ from pathlib import Path
 import requests
 
 import api
+import fetch
 import inseason as I
 import league_page as LP
 import live as LV
@@ -47,7 +48,7 @@ TICK = 10
 FULL_EVERY, MIN_FULL_GAP = 300, 60
 LOGS_EVERY, LOGS_RETRY = 3600, 300
 CODE_EVERY = 120
-ALERT_AFTER = {"tick": 300, "logs": 900, "site": 900}
+ALERT_AFTER = {"tick": 300, "logs": 900, "site": 900, "scoreboard": 900, "injuries": 3600}
 OUT = Path("/srv/cg-live")
 API_PORT = 8787
 STATE = M.DATA / "serve_state.json"
@@ -107,7 +108,7 @@ def lineups_differ(live_lineups, lg):
 
 def write_atomic(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text)
     os.replace(tmp, path)
 
@@ -195,9 +196,9 @@ class Publisher:
         self.session = requests.Session()
         self.live_feed, self.full_feed = Feed(self.session, LIVE_VIEWS), Feed(self.session, FULL_VIEWS)
         self.lg = self.lv = self.tx = self.data = self.published = None
-        self.full_at, self.rebuild, self.inputs = 0.0, True, None
+        self.full_at, self.rebuild, self.inputs, self.sched_day = 0.0, True, None, None
         self.state = {} if dry_run else load_state()
-        history = self.state.get("history")
+        history = self.state.pop("history", None)
         for path in (HISTORY, None):
             if history is None:
                 try:
@@ -215,7 +216,7 @@ class Publisher:
 
     def save(self):
         if not self.dry:
-            write_atomic(STATE, json.dumps({**self.state, "history": self.history}))
+            write_atomic(STATE, json.dumps(self.state))
 
     def full_refresh(self, live):
         j, _ = self.full_feed.get()
@@ -226,7 +227,14 @@ class Publisher:
         except Exception as e:
             log(f"transactions unavailable: {type(e).__name__}: {e}")
         if not self.dry:
-            (M.DATA / "league_2027.json").write_text(json.dumps(lg))
+            today = I.game_day()
+            if self.sched_day != today and isinstance(M.LIVE_SEASON, int):
+                try:
+                    fetch.refresh_schedule(M.LIVE_SEASON, M.DATA)
+                    self.sched_day = today
+                except Exception as e:
+                    log(f"schedule refresh unavailable: {type(e).__name__}: {e}")
+            write_atomic(M.DATA / "league_2027.json", json.dumps(lg))
             statuses = dict(I.all_statuses())
             if statuses:
                 statuses.update({e[0]: e[3] for t in lg["teams"] for e in t["roster"]})
@@ -234,7 +242,9 @@ class Publisher:
             status_log.record_lineups(lg, live["latest_scoring_period"])
             try:
                 status_log.record_returns(S.injury_returns())     # DECISIONS.md E1
+                self.injuries_ok = True
             except Exception as e:
+                self.injuries_ok = False
                 log(f"injury list unavailable: {type(e).__name__}: {e}")
         self.lg, self.full_at, self.rebuild = lg, time.time(), True
 
@@ -248,7 +258,10 @@ class Publisher:
         try:
             sb = S.scoreboard(I.game_day())
             frac = {k: v[1] for k, v in sb.items()}
-        except Exception:                             # no game clocks this round (as publish_league.py does)
+            self.scoreboard_ok = True
+        except Exception as e:                        # no game clocks this round (as publish_league.py does)
+            self.scoreboard_ok = False
+            log(f"scoreboard unavailable: {type(e).__name__}: {e}")
             sb = frac = None
         started = LV.started_teams(sb)
         slots = {pid: sl for lu in lineups_live(j).values() for pid, sl, _ in lu}   # newest lineups (K1 locks)
@@ -263,7 +276,7 @@ class Publisher:
             self.lv.update(live, frac, started=started, slots=slots)
             what = "live"
         if not self.dry:
-            (M.DATA / "live.json").write_text(json.dumps(live))
+            write_atomic(M.DATA / "live.json", json.dumps(live))
         trend = len((self.history.get("trend") or {}).get(str(live["period"]), []))
         data = LP.build(self.lv, self.history, sb=sb, tx=self.tx)
         if len((self.history.get("trend") or {}).get(str(live["period"]), [])) > trend:   # a new chart point
@@ -359,6 +372,10 @@ def main():
             if what:
                 log(what)
             alert.update("tick", True)
+            if hasattr(pub, "scoreboard_ok"):
+                alert.update("scoreboard", pub.scoreboard_ok, "scoreboard unavailable on both primary and fallback endpoints")
+            if hasattr(pub, "injuries_ok"):
+                alert.update("injuries", pub.injuries_ok, "injury returns endpoint unavailable")
         except Exception as e:
             log(f"tick failed: {type(e).__name__}: {e}")
             alert.update("tick", False, traceback.format_exc())

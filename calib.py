@@ -47,10 +47,15 @@ def cat_p(mA, vA, mB, vB):
     return np.stack(out, -1)
 
 def outcome(tA, tB):
-    o = [(tA[..., 0] / tA[..., 1] > tB[..., 0] / tB[..., 1]), (tA[..., 2] / tA[..., 3] > tB[..., 2] / tB[..., 3])]
+    ra0, rb0 = tA[..., 0] / np.maximum(tA[..., 1], 1e-9), tB[..., 0] / np.maximum(tB[..., 1], 1e-9)
+    ra1, rb1 = tA[..., 2] / np.maximum(tA[..., 3], 1e-9), tB[..., 2] / np.maximum(tB[..., 3], 1e-9)
+    o = [(ra0 > rb0).astype(float) + 0.5 * (ra0 == rb0), (ra1 > rb1).astype(float) + 0.5 * (ra1 == rb1)]
     for s in range(4, 11):
-        o.append(tA[..., s] < tB[..., s] if s == 9 else tA[..., s] > tB[..., s])
-    return np.stack(o, -1).astype(float)
+        if s == 9:
+            o.append((tA[..., s] < tB[..., s]).astype(float) + 0.5 * (tA[..., s] == tB[..., s]))
+        else:
+            o.append((tA[..., s] > tB[..., s]).astype(float) + 0.5 * (tA[..., s] == tB[..., s]))
+    return np.stack(o, -1)
 
 def pbin(p):
     d = np.zeros(p.shape[:-1] + (10,)); d[..., 0] = 1
@@ -67,7 +72,7 @@ for i in range(N):
     A, B = np.split(rng.choice(len(pool), 26, replace=False), 2)
     for w in range(len(weeks)):
         tA, tB = T[A, w].sum(0), T[B, w].sum(0)
-        if tA[1] == 0 or tB[1] == 0: continue
+        if tA[1] == 0 or tB[1] == 0 or tA[3] == 0 or tB[3] == 0: continue
         obs = outcome(tA, tB)
         gA, gB = G[A, w][:, None], G[B, w][:, None]
         pa = cat_p((gA * mu[A]).sum(0), (gA * var[A]).sum(0), (gB * mu[B]).sum(0), (gB * var[B]).sum(0))
@@ -77,7 +82,7 @@ for i in range(N):
         cA, cB = (G[A, w][:, None, None] * cov[A]).sum(0), (G[B, w][:, None, None] * cov[B]).sum(0)
         sA = rng.multivariate_normal(mA_, cA, 300); sB = rng.multivariate_normal(mB_, cB, 300)
         oc = outcome(sA, sB)
-        rows.append(dict(obs_cats=obs.sum(), obs_win=float(obs.sum() >= 5),
+        rows.append(dict(obs_cats=obs.sum(), obs_win=float(obs.sum() > 4.5) + 0.5 * float(obs.sum() == 4.5),
                          pA=pbin(pa), pB=pbin(pb), pC=(oc.sum(-1) >= 5).mean(),
                          cA=pa.sum(), cB=pb.sum(), **{f"o{c}": obs[c] for c in range(9)}, **{f"a{c}": pa[c] for c in range(9)}))
     if i % 100 == 0: print(i, flush=True)

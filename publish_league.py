@@ -38,7 +38,7 @@ def main():
     cfg = json.loads((M.DATA / "publish.json").read_text())
     repo = cfg["repo_dir"]
     lg = sync.normalize(S.espn(["mTeam", "mRoster", "mMatchupScore", "mScoreboard", "mSettings", "mStatus"]))
-    (M.DATA / "league_2027.json").write_text(json.dumps(lg))
+    serve.write_atomic(M.DATA / "league_2027.json", json.dumps(lg))
     statuses = dict(I.all_statuses())                   # whole player pool, plus rostered players outside it
     if statuses:
         statuses.update({e[0]: e[3] for t in lg["teams"] for e in t["roster"]})
@@ -50,14 +50,15 @@ def main():
     except Exception as e:
         log(f"injury list unavailable: {type(e).__name__}: {e}")
     live, _, _ = S.live_from(S.espn(["mMatchupScore", "mScoreboard", "mStatus"]))
-    (M.DATA / "live.json").write_text(json.dumps(live))
+    serve.write_atomic(M.DATA / "live.json", json.dumps(live))
     n = status_log.record_lineups(lg, live["latest_scoring_period"])
     if n:
         log(f"lineup log: {n} change{'s' if n != 1 else ''}")
     try:
-        sb = S.scoreboard(datetime.now())
+        sb = S.scoreboard(I.game_day())
         frac = {k: v[1] for k, v in sb.items()}
-    except Exception:
+    except Exception as e:
+        log(f"scoreboard unavailable: {type(e).__name__}: {e}")
         sb = frac = None
     try:
         tx = S.transactions(live["latest_scoring_period"], back=3)   # earlier moves are already counted in the history
@@ -77,7 +78,7 @@ def main():
         old = json.loads((Path(repo) / "api" / "state.json").read_text()).get("v")
     except Exception:
         old = None
-    HISTORY.write_text(json.dumps(history))                             # committed with the logs (loop.py)
+    serve.write_atomic(HISTORY, json.dumps(history))                    # committed with the logs (loop.py)
     page = Path(repo) / "index.html"
     if state["v"] == old and page.exists() and page.read_text() == LP.shell():
         log("page content unchanged; nothing to push")

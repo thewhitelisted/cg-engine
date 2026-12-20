@@ -225,16 +225,18 @@ def Dof(sd: "SeasonData", variant: str) -> np.ndarray:
 
 def mult_from_shift(shift, A):
     """Role multiplier producing a value shift `shift` [..., P] (value is linear in a common rate scale)."""
-    safe = np.where(np.abs(A) > 1e-6, A, 1.0)
+    ok = A > 1e-6
+    safe = np.where(ok, A, 1.0)
     m = 1 + shift / safe
-    return np.clip(np.where(np.abs(A) > 1e-6, m, 1.0), *MULT_CLIP)
+    return np.clip(np.where(ok, m, 1.0), *MULT_CLIP)
 
 
 def multiplier(beta, D, A):
     """Role multiplier hitting value shift beta * D (value is linear in a common scale of all rates)."""
-    safe = np.where(np.abs(A) > 1e-6, A, 1.0)
+    ok = A > 1e-6
+    safe = np.where(ok, A, 1.0)
     m = 1 + np.multiply.outer(beta, D) / safe
-    return np.clip(np.where(np.abs(A) > 1e-6, m, 1.0), *MULT_CLIP)
+    return np.clip(np.where(ok, m, 1.0), *MULT_CLIP)
 
 
 def market_draws(hyper: dict, n: int, rng):

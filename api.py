@@ -109,7 +109,8 @@ class Hub:
                     q.put_nowait(msg)
                 except queue.Full:
                     self.clients.discard(q)
-                    q.queue.clear()
+                    with q.mutex:
+                        q.queue.clear()
                     q.put_nowait(None)
         return msg
 

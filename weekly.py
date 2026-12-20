@@ -36,7 +36,7 @@ class Ctx:
         M.set_kappa(LIVE_CONFIG["kappa"])
         self.lg = I.load_league()
         self.g = I.gamelogs()
-        self.season = I.inseason_season(M.get_season(M.LIVE_SEASON, proj), self.g)
+        self.season = I.inseason_season(M.get_season(M.LIVE_SEASON, proj), self.g, lg=self.lg)
         self.df = self.season.df
         B = I.build(self.season, self.lg, self.g)               # availability: participation, injuries, IR
         self.B = B
@@ -56,13 +56,17 @@ class Ctx:
         self.ev = M.Evaluator(self.season, proj_unc=True)
         self.truth = self.ev.draw_truth(R, np.random.default_rng(SEED))
         self.val, _ = M.static_value(self.df)
+        self.val_eff = B.get("val_eff", self.val)               # availability-adjusted value (excludes season-ending OUT)
         self.Z = np.stack([M.static_value.last_by_cat[c] for c in CAT_LIST], axis=1)
+        ros_a = np.where(B["G"].sum(axis=1) > 0, (B["G"] * B["A"]).sum(axis=1) / np.maximum(B["G"].sum(axis=1), 1e-9), 1.0)
+        self.Z_eff = self.Z * ros_a[:, None]
+        self.undroppable = set(self.lg.get("undroppable") or [])
         self.base = self.outcomes(self.rost)
         self.wts = self.team_weights()
         self.limits = self.lg.get("position_limits") or POSITION_LIMITS
         self.ir_ids = {t: {e[0] for e in v} for t, v in self.ir.items()}
         sched = pd.read_csv(M.DATA / "schedule_2027.csv", parse_dates=["date"])
-        self.days = sched[(sched.date >= I.game_day()) & (sched.date < self.season.playoff_dates[0])]
+        self.days = sched[(sched.date >= I.game_day()) & (sched.date <= self.season.playoff_dates[1])]
         self.bench_base = self.benched_games(self.rost[self.me])
 
     def roster_ok(self, roster, team_slot):
@@ -93,12 +97,13 @@ class Ctx:
     def games(self, rost):
         """Each remaining matchup's games x availability for these rosters (IR returns displace each roster's own
         weakest players; for the league's rosters this is self.G)."""
-        return I.displaced_games(self.B["G"], self.B["A"], rost, self.irs, self.val)
+        return I.displaced_games(self.B["G"], self.B["A"], rost, self.irs, getattr(self, "val_eff", self.val))
 
-    def week0_for(self, rost):
+    def week0_for(self, rost, late=()):
         """The week in progress (live category odds) with these rosters. A player who changes team (added or traded)
-        starts on the bench, as ESPN places him, so today's started games are locked for him (K1)."""
-        if self.lv is None or np.array_equal(rost, self.rost):
+        starts on the bench, as ESPN places him, so today's started games are locked for him (K1). `late` holds player
+        indices who cannot play today (e.g. post-roster-lock adds or trades under 24h review)."""
+        if self.lv is None or (np.array_equal(rost, self.rost) and not late):
             return self.week0
         team0, team1 = np.full(len(self.df), -1), np.full(len(self.df), -1)
         for s in range(len(rost)):
@@ -107,20 +112,35 @@ class Ctx:
         moved = np.where((team1 >= 0) & (team1 != team0))[0]
         keep = self.lv.slot_now[moved].copy()
         self.lv.slot_now[moved] = 12
+        old_late = getattr(self.lv, "late", ())
+        if late:
+            self.lv.late = tuple(late)
+        cache = getattr(self.lv, "_cache", None)
+        daily = getattr(self.lv, "_daily", None)
+        if cache is not None:
+            cache.clear()
+        if daily is not None:
+            daily.clear()
         try:
             return self.lv.week0_pc(self.pairs[0], rost)
         finally:
             self.lv.slot_now[moved] = keep
+            if late or old_late:
+                self.lv.late = old_late
+            if cache is not None:
+                cache.clear()
+            if daily is not None:
+                daily.clear()
 
-    def outcomes(self, rost):
+    def outcomes(self, rost, late=(), waivers=False):
         full = I.full(rost, self.irs)
         RR = np.broadcast_to(full[None], (R,) + full.shape).copy()
-        mS, vS = self.ev.truth_team_stats(self.truth, RR, g=self.games(rost))
+        mS, vS = self.ev.truth_team_stats(self.truth, RR, waivers=waivers, g=self.games(rost))
         return L.outcomes_by_rollout(mS, vS, np.random.default_rng(SEED + 1), K=K, pairs=self.pairs, tot0=self.tot0,
-                                     per_week=True, week0_pc=self.week0_for(rost), h2h0=self.h2h0)
+                                     per_week=True, week0_pc=self.week0_for(rost, late=late), h2h0=self.h2h0)
 
-    def delta(self, rost, teams):
-        o = self.outcomes(rost)
+    def delta(self, rost, teams, late=()):
+        o = self.outcomes(rost, late=late, waivers=False)
         res = {}
         for t in teams:
             d = o["dollars"][:, t] - self.base["dollars"][:, t]
@@ -166,7 +186,10 @@ def performance(cx):
                          f"{'' if pr is None else f'{pr:.0%}'} | {', '.join(sorted(won))} |")
         scored = [(preds[r[0]], r) for r in res if r[0] in preds]
         if scored:
-            br = np.mean([(p["p_win"] - float(((r[4] > r[5]) if r[1] == MY_TEAM else (r[5] > r[4])))) ** 2 for p, r in scored])
+            def obs_y(r):
+                a_, b_ = (r[4], r[5]) if r[1] == MY_TEAM else (r[5], r[4])
+                return 1.0 if a_ > b_ else (0.5 if a_ == b_ else 0.0)
+            br = np.mean([(p["p_win"] - obs_y(r)) ** 2 for p, r in scored])
             lines.append(f"\nMatchup predictions scored so far: {len(scored)}; Brier {br:.3f} (0.25 = coin flip).")
     else:
         lines.append("No completed matchups yet.")
@@ -204,60 +227,84 @@ def week_preview(cx):
     else:
         gw = I.games_by_period(cx.season, [period])[:, 0] if period in I.PERIOD_WEEKS else np.zeros(len(cx.df))
     ev = cx.ev
-    ev.wmu, ev.wvar, ev.own = ev.weekly(ev.mu, ev.avail, np.repeat(gw[:, None], 4, 1))
-    m, v = ev.team_stats(cx.rost[[cx.me, o]])
-    pc = M.Evaluator.cat_probs(m[0, 0], v[0, 0], m[1, 0], v[1, 0])
-    pw = float(M.Evaluator.matchup_win(pc))
-    games = {"me": int(round(gw[cx.rost[cx.me][cx.rost[cx.me] >= 0]].sum())), "opp": int(round(gw[cx.rost[o][cx.rost[o] >= 0]].sum()))}
+    old_wmu, old_wvar, old_own = ev.wmu, ev.wvar, ev.own
+    try:
+        ev.wmu, ev.wvar, ev.own = ev.weekly(ev.mu, ev.avail, np.repeat(gw[:, None], 4, 1))
+        full = I.full(cx.rost, cx.irs)
+        m, v = ev.team_stats(full[[cx.me, o]])
+        pc = M.Evaluator.cat_probs(m[0, 0], v[0, 0], m[1, 0], v[1, 0])
+        pw = float(M.Evaluator.matchup_win(pc))
+        games = {"me": int(round(gw[full[cx.me][full[cx.me] >= 0]].sum())), "opp": int(round(gw[full[o][full[o] >= 0]].sum()))}
+    finally:
+        ev.wmu, ev.wvar, ev.own = old_wmu, old_wvar, old_own
     cx.week = {"g": gw, "opp": o, "k": k}
     pred = {"period": period, "opponent": cx.names[o], "p_win": pw, "cats": dict(zip(CAT_LIST, map(float, pc))),
             "games": games, "made": pd.Timestamp.now().isoformat(), "model_weeks": wk}
     f = OUT / f"pred_wk{period:02d}.json"
     if not f.exists():                    # logged once, before the week, so it can be scored honestly
         f.write_text(json.dumps(pred, indent=1))
-    ev.wmu, ev.wvar, ev.own = ev.weekly(ev.mu, ev.avail)    # restore the typical-week view
     return period, pred, gw
 
 
 # ---------------------------------------------------------------- actions
-def week_win(cx, my_roster):
-    """P(win this week's matchup) for an alternative roster of ours (this week's games)."""
-    ev, wk = cx.ev, getattr(cx, "week", None)
+def week_win(cx, my_roster, late=()):
+    """P(win this week's matchup) for an alternative roster of ours (uses live engine when in-progress)."""
+    wk = getattr(cx, "week", None)
     if wk is None:
         return None
+    if cx.lv is not None and wk.get("k") == 0:
+        import live as LV
+        r = cx.rost.copy()
+        r[cx.me] = my_roster
+        pc0 = cx.week0_for(r, late=late)
+        for idx_p, (h, a_) in enumerate(cx.pairs[0]):
+            if h == cx.me:
+                return float(LV.win_week(pc0[idx_p]))
+            if a_ == cx.me:
+                return float(1.0 - LV.win_week(pc0[idx_p]))
+    ev = cx.ev
     g = wk["g"]
     if wk.get("k") is not None:                                  # this roster's own IR displacement
         r = cx.rost.copy()
         r[cx.me] = my_roster
         g = cx.games(r)[:, wk["k"]]
-    ev.wmu, ev.wvar, ev.own = ev.weekly(ev.mu, ev.avail, np.repeat(g[:, None], 4, 1))
-    m, v = ev.team_stats(np.stack([my_roster, cx.rost[wk["opp"]]]))
-    p = float(M.Evaluator.matchup_win(M.Evaluator.cat_probs(m[0, 0], v[0, 0], m[1, 0], v[1, 0])))
-    ev.wmu, ev.wvar, ev.own = ev.weekly(ev.mu, ev.avail)
-    return p
+    old_wmu, old_wvar, old_own = ev.wmu, ev.wvar, ev.own
+    try:
+        ev.wmu, ev.wvar, ev.own = ev.weekly(ev.mu, ev.avail, np.repeat(g[:, None], 4, 1))
+        full = I.full(cx.rost, cx.irs)
+        r_me = np.concatenate([my_roster, cx.irs[cx.me]])
+        m, v = ev.team_stats(np.stack([r_me, full[wk["opp"]]]))
+        return float(M.Evaluator.matchup_win(M.Evaluator.cat_probs(m[0, 0], v[0, 0], m[1, 0], v[1, 0])))
+    finally:
+        ev.wmu, ev.wvar, ev.own = old_wmu, old_wvar, old_own
 
 
 def waiver_actions(cx, gw, n_add=18, n_drop=4):
-    taken = set(cx.rost[cx.rost >= 0].ravel()) | {p for t in cx.ir.values() for p in []}
+    taken = set(cx.rost[cx.rost >= 0].ravel())
     rostered_ids = {e[0] for t in cx.lg["teams"] for e in t["roster"]}
-    fa = np.array([p for p in range(len(cx.df)) if p not in taken and int(cx.df["id"][p]) not in rostered_ids])
+    fa = np.array([p for p in range(len(cx.df)) if p not in taken and int(cx.df["id"].iloc[p]) not in rostered_ids])
     w = cx.wts[cx.me]
-    adds = fa[np.argsort(-(cx.Z[fa] @ w))][:n_add]
-    mine = cx.rost[cx.me][cx.rost[cx.me] >= 0]
-    drops = mine[np.argsort(cx.val[mine])][:n_drop]
-    if gw is not None:                     # streaming candidates: most games this week among decent free agents
-        decent = fa[np.argsort(-cx.val[fa])][:80]
+    Z_use = getattr(cx, "Z_eff", cx.Z)
+    val_use = getattr(cx, "val_eff", cx.val)
+    undrop = getattr(cx, "undroppable", set())
+    adds = fa[np.argsort(-(Z_use[fa] @ w))][:n_add]
+    mine = [p for p in cx.rost[cx.me] if p >= 0 and int(cx.df["id"].iloc[p]) not in undrop]
+    drops = np.array(sorted(mine, key=lambda p: val_use[p])[:n_drop], dtype=int)
+    if gw is not None:                     # streaming candidates: most games this week among healthy free agents
+        decent = fa[np.argsort(-val_use[fa])][:80]
         adds = np.unique(np.r_[adds, decent[np.argsort(-gw[decent], kind="stable")][:10]])
     base_week = week_win(cx, cx.rost[cx.me])
+    locked_today = (cx.lg.get("transaction_scoring_period") or 0) > (cx.lg.get("latest_scoring_period") or 0)
     out = []
     for a, d in itertools.product(adds, drops):
         r = cx.rost.copy()
         r[cx.me][r[cx.me] == d] = a
         if not cx.roster_ok(r[cx.me], cx.me):
             continue
-        res = cx.delta(r, [cx.me])[cx.me]
+        late = (int(a),) if locked_today else ()
+        res = cx.delta(r, [cx.me], late=late)[cx.me]
         res["benched"] = cx.benched_games(r[cx.me]) - cx.bench_base
-        wk = week_win(cx, r[cx.me])
+        wk = week_win(cx, r[cx.me], late=late)
         out.append({"type": "Add/drop", "move": f"Add {cx.name(a)}, drop {cx.name(d)}",
                     "games_this_week": None if gw is None else int(round(gw[a] - gw[d])),
                     "dWeek": None if wk is None else wk - base_week, **res})
@@ -265,62 +312,102 @@ def waiver_actions(cx, gw, n_add=18, n_drop=4):
 
 
 def trade_ideas(cx, per_team=4, top=36):
+    dl = cx.lg.get("trade_deadline")
+    if dl and pd.Timestamp.now(tz="UTC") > pd.Timestamp(dl, unit="ms", tz="UTC"):
+        return []
     me, w_me = cx.me, cx.wts[cx.me]
     mine = [p for p in cx.rost[me] if p >= 0]
-    mkt = cx.df["mkt"].to_numpy(float)
+    Z_use = getattr(cx, "Z_eff", cx.Z)
+    val_use = getattr(cx, "val_eff", cx.val)
+    v_rank = np.argsort(np.argsort(-val_use)) + 1.0
+    mkt_pre = cx.df["mkt"].to_numpy(float)
+    n_med = float(np.median(cx.df.get("games_to_date", np.zeros(len(cx.df)))))
+    alpha = min(n_med / (n_med + 15.0), 0.75)
+    mkt = (1.0 - alpha) * mkt_pre + alpha * v_rank
+    rostered_ids = {e[0] for t in cx.lg["teams"] for e in t["roster"]}
+    fa_pool = [p for p in np.argsort(-val_use) if int(cx.df["id"].iloc[p]) not in rostered_ids]
+    z_fa = Z_use[fa_pool[0]] if fa_pool else np.zeros(len(CAT_LIST))
     cands = []
     for o in range(12):
         if o == me:
             continue
         theirs = [p for p in cx.rost[o] if p >= 0]
+        if not theirs:
+            continue
         w_o = cx.wts[o]
+        drop_o = min(theirs, key=lambda p: val_use[p])
+        z_drop_o = Z_use[drop_o]
+        drop_me = min(mine, key=lambda p: val_use[p]) if mine else None
+        z_drop_me = Z_use[drop_me] if drop_me is not None else np.zeros(len(CAT_LIST))
         local = []
         for a in mine:                                               # 1-for-1
             for b in theirs:
-                gu, gt = cx.Z[b] @ w_me - cx.Z[a] @ w_me, cx.Z[a] @ w_o - cx.Z[b] @ w_o
-                if gu > 0.15 and gt > -0.3 and mkt[a] <= mkt[b] + 12:
+                gu = Z_use[b] @ w_me - Z_use[a] @ w_me
+                gt = Z_use[a] @ w_o - Z_use[b] @ w_o
+                if gu > 0.15 and gt > -0.25 and mkt[a] <= mkt[b] + 20:
                     local.append((gu + 0.5 * min(gt, 0), o, (a,), (b,)))
-        top_b = sorted(theirs, key=lambda p: -cx.val[p])[:5]
+        top_b = sorted(theirs, key=lambda p: -val_use[p])[:6]
         for b in top_b:                                              # 2-for-1: consolidate depth into a star
             for a1, a2 in itertools.combinations(mine, 2):
-                gu = cx.Z[b] @ w_me - (cx.Z[a1] + cx.Z[a2]) @ w_me * 0.5
-                gt = (cx.Z[a1] + cx.Z[a2]) @ w_o * 0.5 - cx.Z[b] @ w_o
-                if gu > 0.3 and gt > -0.3 and min(mkt[a1], mkt[a2]) <= mkt[b] + 6:
+                gu = (Z_use[b] + z_fa - Z_use[a1] - Z_use[a2]) @ w_me
+                gt = (Z_use[a1] + Z_use[a2] - Z_use[b] - z_drop_o) @ w_o
+                if gu > 0.25 and gt > -0.25 and min(mkt[a1], mkt[a2]) <= mkt[b] + 15:
                     local.append((gu + 0.5 * min(gt, 0), o, (a1, a2), (b,)))
+        top_a = sorted(mine, key=lambda p: -val_use[p])[:4]
+        for a in top_a:                                              # 1-for-2: split a star into two starters
+            for b1, b2 in itertools.combinations(theirs, 2):
+                gu = (Z_use[b1] + Z_use[b2] - Z_use[a] - z_drop_me) @ w_me
+                gt = (Z_use[a] + z_fa - Z_use[b1] - Z_use[b2]) @ w_o
+                if gu > 0.25 and gt > -0.25 and mkt[a] <= min(mkt[b1], mkt[b2]) + 15:
+                    local.append((gu + 0.5 * min(gt, 0), o, (a,), (b1, b2)))
         cands += sorted(local, key=lambda x: -x[0])[:per_team]
     cands = sorted(cands, key=lambda x: -x[0])[:top]
     out = []
     for _, o, give, get in cands:
         r = cx.rost.copy()
-        r[me] = apply_trade(cx, r[me], give, get, receiving=True, team_slot=me)
-        r[o] = apply_trade(cx, r[o], get, give, receiving=True, team_slot=o)
+        r[me] = apply_trade(cx, r[me], give, get, team_slot=me)
+        r[o] = apply_trade(cx, r[o], get, give, team_slot=o)
         if not (cx.roster_ok(r[me], me) and cx.roster_ok(r[o], o)):
             continue
-        res = cx.delta(r, [me, o])
+        late = tuple(int(p) for p in (*give, *get))
+        res = cx.delta(r, [me, o], late=late)
         res[me]["benched"] = cx.benched_games(r[me]) - cx.bench_base
         out.append({"type": "Trade", "partner": cx.names[o],
                     "move": f"Give {' + '.join(cx.name(p) for p in give)} to {cx.names[o]} for {' + '.join(cx.name(p) for p in get)}",
                     **res[me], "partner_dE$": res[o]["dE$"],
-                    "market": "fair" if sum(1 / mkt[p] for p in give) >= 0.8 * sum(1 / mkt[p] for p in get) else "you win on ADP"})
+                    "market": "fair" if sum(1 / (mkt[p] + 10) for p in give) >= 0.85 * sum(1 / (mkt[p] + 10) for p in get) else "you win on value"})
     return out
 
 
 def apply_trade(cx, roster, out_players, in_players, receiving=True, team_slot=None):
-    """Swap players; with more incoming than outgoing, drop the lowest-value players; with fewer, add the best FA
-    (a player on no league roster, IR slots included) that keeps team_slot's roster within the position limits."""
+    """Swap players; with more incoming than outgoing, drop lowest-value droppable players (preserving position limits);
+    with fewer, add the best healthy legal FA (on no league roster, IR slots included)."""
+    ve = getattr(cx, "val_eff", None)
+    val_use = ve if isinstance(ve, np.ndarray) else cx.val
+    ud = getattr(cx, "undroppable", None)
+    undrop = ud if isinstance(ud, (set, list, tuple)) else set()
+    ids = cx.df["id"].to_numpy()
     r = [p for p in roster if p >= 0 and p not in out_players] + list(in_players)
-    r = sorted(r, key=lambda p: -cx.val[p])[: M.ROSTER]
+    while len(r) > M.ROSTER:
+        drop_order = sorted(r, key=lambda p: (int(ids[p]) in undrop, val_use[p]))
+        dropped = None
+        if team_slot is not None:
+            for cand in drop_order:
+                trial = [x for x in r if x != cand]
+                if cx.roster_ok(np.array(trial), team_slot):
+                    dropped = cand
+                    break
+        r.remove(drop_order[0] if dropped is None else dropped)
     if len(r) < M.ROSTER:
         rostered = {e[0] for t in cx.lg["teams"] for e in t["roster"]}
-        ids = cx.df["id"].to_numpy()
-        for p in np.argsort(-cx.val):
+        for p in np.argsort(-val_use):
             if len(r) == M.ROSTER:
                 break
             if int(ids[p]) in rostered or p in r:
                 continue
             if team_slot is not None and not cx.roster_ok(np.array(r + [p]), team_slot):
                 continue
-            r.append(p)
+            r.append(int(p))
     arr = np.full(M.ROSTER, -1, int)
     arr[: len(r)] = r
     return arr
@@ -329,10 +416,14 @@ def apply_trade(cx, roster, out_players, in_players, receiving=True, team_slot=N
 def lineup_flags(cx):
     flags = []
     me_team = next(t for t in cx.lg["teams"] if t["id"] == MY_TEAM)
+    ir_cap = int(cx.lg.get("ir_slots", I.N_IR))
     ir_used = sum(1 for e in me_team["roster"] if e[2] == I.IR_SLOT)
     for e in me_team["roster"]:
-        if e[3] in ("OUT", "INJURY_RESERVE") and e[2] != I.IR_SLOT:
-            flags.append(f"{e[1]} is {e[3]}: move to IR ({2 - ir_used} IR slot(s) free) and use the open spot.")
+        if e[2] == I.IR_SLOT and e[3] not in I.OUT_STATUSES:
+            flags.append(f"BLOCKING IR: {e[1]} is {e[3] or 'ACTIVE'} in IR — ESPN blocks all adds until activated or dropped.")
+        elif e[3] in I.OUT_STATUSES and e[2] != I.IR_SLOT:
+            slot_txt = f"{ir_cap - ir_used} IR slot(s) free" if ir_used < ir_cap else "IR full — consider swap"
+            flags.append(f"{e[1]} is {e[3]} in active/bench ({slot_txt}).")
     return flags
 
 
@@ -364,16 +455,25 @@ def main():
         playoff_data.main()
         headline = next(t for t in json.loads((M.DATA / "dashboard.json").read_text())["teams"] if t["id"] == MY_TEAM)
     hist = OUT / "history.csv"
-    row = pd.DataFrame([{"date": str(date.today()), "period": period, "exp_dollars": E[t_me],
-                         "p_title": b["title"][:, t_me].mean(), "p_playoffs": b["playoffs"][:, t_me].mean(),
+    today_str = I.game_day().strftime("%Y-%m-%d")
+    e_log = headline["exp_dollars"] if headline is not None else E[t_me]
+    ti_log = headline["p_1st"] if headline is not None else b["title"][:, t_me].mean()
+    po_log = headline["p_playoffs"] if headline is not None else b["playoffs"][:, t_me].mean()
+    row = pd.DataFrame([{"date": today_str, "period": period, "exp_dollars": e_log,
+                         "p_title": ti_log, "p_playoffs": po_log,
                          "games_played_median": float(np.median(cx.df["games_to_date"]))}])
-    row.to_csv(hist, mode="a", header=not hist.exists(), index=False)
+    if hist.exists():
+        old_h = pd.read_csv(hist)
+        old_h = old_h[old_h["date"].astype(str) != today_str]
+        pd.concat([old_h, row], ignore_index=True).to_csv(hist, index=False)
+    else:
+        row.to_csv(hist, index=False)
 
     acts = waiver_actions(cx, gw) + trade_ideas(cx)
     A = pd.DataFrame(acts)
     good = A[(A["dE$"] > 2 * A["se"]) & (A["dE$"] > 0.25)].sort_values("dE$", ascending=False)
     trades = A[A.type == "Trade"].sort_values("dE$", ascending=False)
-    lines = [f"# Weekly report — {date.today()} (matchup period {period})", ""]
+    lines = [f"# Weekly report — {today_str} (matchup period {period})", ""]
     if headline is not None:
         allE = [t["exp_dollars"] for t in json.loads((M.DATA / "dashboard.json").read_text())["teams"]]
         e_me, ti, po = headline["exp_dollars"], headline["p_1st"], headline["p_playoffs"]
@@ -435,9 +535,9 @@ def main():
     lines += ["", f"_Simulation: {R} simulated seasons × {K} league runs on the real remaining schedule; "
               f"rates blend projections with {int(np.median(cx.df['games_to_date']))} median games of data._"]
     report = "\n".join(lines)
-    f = OUT / f"report_{date.today()}.md"
+    f = OUT / f"report_{today_str}.md"
     f.write_text(report)
-    A.to_csv(OUT / f"actions_{date.today()}.csv", index=False)
+    A.to_csv(OUT / f"actions_{today_str}.csv", index=False)
     print(report)
 
 

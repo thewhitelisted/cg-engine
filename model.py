@@ -278,6 +278,8 @@ class Evaluator:
         self.team = season.team_idx
         val, self.vscale = static_value(df)
         order = np.argsort(-val)
+        if "u1" in df:                     # rows added in-season for rostered players (U1) stay out of replacement level
+            order = order[~df["u1"].to_numpy(bool)[order]]
         lo, hi = N_TEAMS * ROSTER, N_TEAMS * ROSTER + 45
         self.repl_mu = self.mu[order[lo:hi]].mean(axis=0)
         self.repl_var = self.var[order[lo:hi]].mean(axis=0)
@@ -286,16 +288,19 @@ class Evaluator:
         s_v = self.bel["s_v"] if self.bel else 1.0
         if proj_unc:
             # Analytic average over projection error: add its variance to the weekly-mean variance.
+            em = getattr(season, "err_mult", None)
+            em2 = 1.0 if em is None else np.asarray(em, float)[:, None, None] ** 2
             pv = projection_var(df, season.err) * s_v**2
             a = self.avail[:, None, None]
             gp_sd = season.err["gp_resid"].std() * s_v
             gap = self.mu[:, None, :] - INJURY_RECOVERY * self.repl_mu[None, None, :]
-            extra = a**2 * pv[:, None, :] + (gp_sd * gap) ** 2
+            extra = em2 * (a**2 * pv[:, None, :] + (gp_sd * gap) ** 2)
             if self.bel:
                 # uncertainty in the season's market weights (belief layer): rate multiplier and GP shift
                 b = self.bel
-                extra = extra + a**2 * (b["m_sd"][:, None, None] * self.mu[:, None, :]) ** 2
-                extra = extra + (b["g_sd"][:, None, None] * gap) ** 2
+                w2 = em2 ** 2
+                extra = extra + w2 * a**2 * (b["m_sd"][:, None, None] * self.mu[:, None, :]) ** 2
+                extra = extra + w2 * (b["g_sd"][:, None, None] * gap) ** 2
             self.wvar = self.wvar + self.g[:, :, None] ** 2 * extra
 
     def weekly(self, mu, avail, g=None):
@@ -345,13 +350,18 @@ class Evaluator:
             value = truth["value"]
             r1 = np.arange(R)[:, None]
             drafted = np.zeros(value.shape, bool)
-            drafted[r1, idx.reshape(R, -1)] = True
+            flat_r = rosters.reshape(R, -1)
+            ok_r = flat_r >= 0
+            ri_ok, ci_ok = np.where(ok_r)
+            drafted[ri_ok, flat_r[ri_ok, ci_ok]] = True
             fa_val = np.where(drafted, -np.inf, value)
             top = np.argpartition(-fa_val, WAIVER_DEPTH, axis=1)[:, :WAIVER_DEPTH]
             rep_mu = truth["mu"][r1, top].mean(1)[:, None, None, :]
             rep_avail = truth["avail"][r1, top].mean(1)[:, None, None]
             rep_val = value[r1, top].mean(1)[:, None, None]
-            bust = (value[r, idx] < rep_val) & (rosters >= 0)
+            # Only active roster slots (not IR slots >= ROSTER) get automatic waiver replacement
+            active_slot = np.arange(rosters.shape[-1])[None, None, :] < ROSTER
+            bust = (value[r, idx] < rep_val) & (rosters >= 0) & active_slot
             mu = np.where(bust[..., None], LEARN_FRAC * mu + (1 - LEARN_FRAC) * rep_mu, mu)
             avail = np.where(bust, LEARN_FRAC * avail + (1 - LEARN_FRAC) * rep_avail, avail)
         G = self.g if g is None else g
@@ -365,12 +375,15 @@ class Evaluator:
         vA, vB = vA * k2, vB * k2
         out = []
         for x, a in (("fgx", "fga"), ("ftx", "fta")):
-            ra = mA[..., SK[x]] / mA[..., SK[a]]
-            rb = mB[..., SK[x]] / mB[..., SK[a]]
-            sd = np.sqrt(vA[..., SK[x]] / mA[..., SK[a]] ** 2 + vB[..., SK[x]] / mB[..., SK[a]] ** 2)
+            aA = np.maximum(mA[..., SK[a]], 1e-9)
+            aB = np.maximum(mB[..., SK[a]], 1e-9)
+            ra = mA[..., SK[x]] / aA
+            rb = mB[..., SK[x]] / aB
+            sd = np.sqrt(np.maximum(vA[..., SK[x]] / aA ** 2 + vB[..., SK[x]] / aB ** 2, 1e-12))
             out.append(norm.cdf((ra - rb) / sd))
         for s in ("tpm", "reb", "ast", "stl", "blk", "tov", "pts"):
-            p = norm.cdf((mA[..., SK[s]] - mB[..., SK[s]]) / np.sqrt(vA[..., SK[s]] + vB[..., SK[s]]))
+            sd = np.sqrt(np.maximum(vA[..., SK[s]] + vB[..., SK[s]], 1e-12))
+            p = norm.cdf((mA[..., SK[s]] - mB[..., SK[s]]) / sd)
             out.append(1 - p if s == "tov" else p)
         return np.stack(out, axis=-1)
 
@@ -423,7 +436,7 @@ class Evaluator:
             for b in range(3):
                 cols = np.where(pb == b)[0]
                 res[:, cols] = rng.choice(bin_res[b], (R, len(cols)))
-            avail = np.clip(self.avail + res, 0, 1)
+            avail = np.clip(self.avail + res * s_v * em, 0, 1)
         else:
             avail = np.clip(self.avail + rng.choice(err["gp_resid"], (R, P)) * s_v * em, 0, 1)
         if self.bel:

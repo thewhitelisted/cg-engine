@@ -49,6 +49,8 @@ def record(statuses, path=LOG, now=None):
 
 def record_lineups(lg, scoring_period, path=LINEUP_LOG, now=None):
     """Append a row for every (team, player) whose lineup slot or scoring period changed; returns rows written."""
+    if not lg or not lg.get("teams"):                   # empty snapshot: log nothing rather than false drops
+        return 0
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     prev = {}
     if path.exists():

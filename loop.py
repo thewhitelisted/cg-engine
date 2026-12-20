@@ -52,14 +52,21 @@ def save_status_log():
     changed = [p for p in LOGS
                if subprocess.run(["git", "status", "--porcelain", "--", p], capture_output=True, text=True).stdout.strip()]
     if changed:
-        subprocess.run(git + ["add", *changed])
-        subprocess.run(git + ["commit", "-q", "-m", "Status and lineup logs"])
+        subprocess.run(git + ["add", *changed], check=True)
+        r = subprocess.run(git + ["commit", "-q", "-m", "Status and lineup logs"], capture_output=True, text=True)
+        if r.returncode != 0 and "nothing to commit" not in (r.stdout + r.stderr):
+            raise RuntimeError(f"log commit failed: {r.stderr.strip()[:200]}")
     ahead = subprocess.run(["git", "rev-list", "--count", "@{u}..HEAD"], capture_output=True, text=True).stdout.strip()
     if ahead in ("", "0"):
         return
-    subprocess.run(git + ["pull", "-q", "--rebase", "--autostash"])
-    if subprocess.run(["git", "push", "-q"]).returncode != 0:
+    rp = subprocess.run(git + ["pull", "-q", "--rebase", "--autostash"], capture_output=True, text=True)
+    if rp.returncode != 0:
+        subprocess.run(["git", "rebase", "--abort"], capture_output=True)
+        raise RuntimeError(f"log pull/rebase failed: {rp.stderr.strip()[:200]}")
+    ps = subprocess.run(["git", "push", "-q"], capture_output=True, text=True)
+    if ps.returncode != 0:
         print("status log push failed; retrying after the next publish")
+        raise RuntimeError(f"log push failed: {ps.stderr.strip()[:200]}")
 
 
 def update_code():

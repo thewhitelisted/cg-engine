@@ -71,13 +71,15 @@ def transactions(sp_now, back=8):
 
 
 NEVER_STARTED = ("STATUS_POSTPONED", "STATUS_CANCELED")
-INJURIES = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+INJURIES = "https://site.web.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+SCOREBOARD_URL = "https://site.web.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+WEB_HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
 def injury_returns():
     """ESPN's NBA injury list: {player_id: (status, expected return date "YYYY-MM-DD" or "")} (DECISIONS.md E1). Player
     ids are ESPN's (the fantasy ids); statuses as in status_log (OUT, DAY_TO_DAY, ...)."""
-    r = requests.get(INJURIES, timeout=20)
+    r = requests.get(INJURIES, headers=WEB_HEADERS, timeout=20)
     r.raise_for_status()
     out = {}
     for team in r.json().get("injuries", []):
@@ -89,16 +91,51 @@ def injury_returns():
     return out
 
 
+def _scoreboard_fallback(day: datetime, now=None):
+    """Fallback scoreboard from lm-api-reads proTeamSchedules_wl when site.web.api.espn.com fails."""
+    import fetch
+    now_utc = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.tz_localize("UTC")
+    want = day.strftime("%Y-%m-%d")
+    out = {}
+    for g in fetch.fetch_schedule_tips(M.LIVE_SEASON):
+        ev_day = g["tip_utc"].tz_convert("US/Eastern").strftime("%Y-%m-%d")
+        if ev_day != want:
+            continue
+        tip = g["tip_utc"]
+        started = bool(g["valid_for_locking"]) and (g["stats_official"] or tip <= now_utc)
+        if g["stats_official"]:
+            state, left, detail = "post", 0.0, "Final"
+        elif started:
+            elapsed_min = max(0.0, (now_utc - tip).total_seconds() / 60.0)
+            if elapsed_min >= 175.0:
+                state, left, detail = "post", 0.0, "Final"
+            else:
+                left = float(np.clip(1.0 - max(0.0, elapsed_min - 10.0) / 125.0, 0.05, 1.0))
+                state, detail = "in", "In Progress"
+        else:
+            state, left = "pre", 1.0
+            detail = tip.tz_convert("US/Eastern").strftime("%-I:%M %p ET")
+        line = f"{g['away_abbrev']} @ {g['home_abbrev']}"
+        for tid in (g["home"], g["away"]):
+            out[tid] = (state, left, detail, line, started)
+    return out
+
+
 def scoreboard(day: datetime, now=None):
     """NBA games today: {pro_team_id: (state, share of game left, short detail, score line, started)}. started: the
     scheduled tip has passed or the game is in progress or final (ESPN locks lineups at the scheduled tip); a postponed
     or cancelled game never starts (DECISIONS.md K1)."""
-    r = requests.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard",
-                     params={"dates": day.strftime("%Y%m%d")}, timeout=20)
-    r.raise_for_status()
+    try:
+        r = requests.get(SCOREBOARD_URL, params={"dates": day.strftime("%Y%m%d")}, headers=WEB_HEADERS, timeout=20)
+        r.raise_for_status()
+        events = r.json().get("events", [])
+    except Exception:
+        return _scoreboard_fallback(day, now=now)
     out = {}
     want = day.strftime("%Y-%m-%d")
-    for e in r.json().get("events", []):
+    for e in events:
         # only games actually dated `day` (US Eastern): a stale or wrong reply must not zero out today's games
         try:
             ev_day = pd.Timestamp(e["date"]).tz_convert("US/Eastern").strftime("%Y-%m-%d")
@@ -109,15 +146,16 @@ def scoreboard(day: datetime, now=None):
         c = e["competitions"][0]
         st = c["status"]
         state = st["type"]["state"]
-        started = st["type"].get("name") not in NEVER_STARTED and (
+        never = st["type"].get("name") in NEVER_STARTED
+        started = (not never) and (
             state in ("in", "post") or pd.Timestamp(e["date"]) <= (now or pd.Timestamp.now(tz="UTC")))
         per, clock = int(st.get("period") or 0), float(st.get("clock") or 0)
-        if state == "pre":
-            left = 1.0
-        elif state == "post":
+        if never or state == "post":
             left = 0.0
+        elif state == "pre":
+            left = 1.0
         else:
-            left = max(0.0, ((4 - per) * 720 + clock) / 2880) if per <= 4 else 0.0
+            left = max(0.0, ((4 - per) * 720 + clock) / 2880) if per <= 4 else max(0.0, clock / 2880)
         teams = [(int(t["team"]["id"]), t["team"]["abbreviation"], t.get("score")) for t in c["competitors"]]
         line = " · ".join(f"{a} {s}" for _, a, s in teams)
         for tid, _, _ in teams:
@@ -209,21 +247,32 @@ def loop():
     while True:
         wait = SLOW
         try:
-            now = datetime.now()
+            now = datetime.now(I.ET)
             if lv is None or time.time() - last_roster > ROSTER_EVERY:
+                import os
                 lg = sync.normalize(espn(["mTeam", "mRoster", "mMatchupScore", "mSettings", "mStatus"]))
-                (M.DATA / "league_2027.json").write_text(json.dumps(lg))
+                p = M.DATA / "league_2027.json"
+                tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(lg))
+                os.replace(tmp, p)
                 last_roster = time.time()
                 I._GAMELOGS = None                     # fresh season-to-date stats with each roster refresh
                 lv = None
             j = espn(["mMatchupScore", "mScoreboard", "mStatus"])
             live, me_rows, op_rows = live_from(j)
+            slots = {}
+            for m_ in j.get("schedule", []):
+                if m_.get("matchupPeriodId") != live["period"]:
+                    continue
+                for side in ("home", "away"):
+                    for e in (((m_.get(side) or {}).get("rosterForCurrentScoringPeriod") or {}).get("entries") or []):
+                        slots[e["playerId"]] = e["lineupSlotId"]
             games = scoreboard(I.game_day(now))
             frac = {tid: v[1] for tid, v in games.items()}
             if lv is None or lv.period != live["period"]:
-                lv = LV.Live(live=live, today_frac=frac, lg=I.load_league(), started=LV.started_teams(games))
+                lv = LV.Live(live=live, today_frac=frac, lg=I.load_league(), started=LV.started_teams(games), slots=slots)
             else:
-                lv.update(live, frac, started=LV.started_teams(games))
+                lv.update(live, frac, started=LV.started_teams(games), slots=slots)
             st = compute(lv, live, me_rows, op_rows, games)
             any_live = any(v[0] == "in" for v in games.values())
             evening_games = any(v[0] == "pre" for v in games.values()) and now.hour >= 17
@@ -245,7 +294,7 @@ def loop():
                     if (old - 0.5) * (c["p"] - 0.5) < 0 and abs(c["p"] - old) >= NOTIFY_CAT_MOVE:
                         notify("Category flipped", f"{c['cat']}: {old:.0%} → {c['p']:.0%} for you")
                         last_note["cats"][c["cat"]] = c["p"]
-            day = now.strftime("%Y-%m-%d")
+            day = I.game_day(now).strftime("%Y-%m-%d")
             if games and all(v[0] == "post" for v in games.values()) and day not in notified_final:
                 lead = sum(c["p"] > 0.5 for c in st["cats"])
                 notify("Tonight's games are final", f"You're favoured in {lead} of 9 categories; {st['p_win']:.0%} to win the week")

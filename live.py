@@ -53,12 +53,12 @@ def remaining_games(season, g, period, today=None, from_tomorrow=False, today_fr
     today_frac: {pro_team_id: share of today's game still to play} from the live NBA scoreboard; when given it
     replaces the box-score check, so in-progress games count only their unplayed part."""
     today = I.game_day() if today is None else today
-    _, end = period_dates(season, period)
+    start, end = period_dates(season, period)
     sch = pd.read_csv(M.DATA / "schedule_2027.csv", parse_dates=["date"])
-    first = today + pd.Timedelta(days=1) if from_tomorrow else today
+    first = max(today + pd.Timedelta(days=1) if from_tomorrow else today, start)
     rem = sch[(sch.date >= first) & (sch.date <= end)]
     done_today = set()
-    if not from_tomorrow and len(g):
+    if not from_tomorrow and g is not None and len(g):
         sp_today = sch.loc[sch.date == today, "scoring_period"].unique()
         done_today = set(g.loc[g.scoring_period.isin(sp_today), "id"])
     n = np.zeros(len(season.df))
@@ -72,7 +72,7 @@ def remaining_games(season, g, period, today=None, from_tomorrow=False, today_fr
             n[i] -= 1 - today_frac.get(tm, 1.0)
         elif pid in done_today:
             n[i] -= 1
-    return n
+    return np.maximum(n, 0.0)
 
 
 def known_totals(tot):
@@ -94,33 +94,91 @@ def final_dist(season, roster, known, n_rem, a):
     return m, np.maximum(v, 1e-9)
 
 
-def win_week(pc):
-    """P(win at least 5 of 9) from category chances [..., 9]: a float for one matchup, an array for a batch.
-    L3: over-dispersed normal on categories won; L1b: independent Poisson-binomial."""
-    pc = np.asarray(pc)
+def _win_week_one(pc_row, locked_ties=None):
+    """Exact/calibrated P(win matchup + 0.5*P(tie)) for a single 9-category vector.
+    Handles locked categories & ties accurately:
+      - 0 live categories: exact outcome (1.0 win, 0.5 tie, 0.0 loss — fixes 4-3-2 completed wins).
+      - 1-2 genuinely live categories (0.02 < p < 0.98): exact Poisson-binomial over all non-tied categories
+        (eliminates fat-tail Normal distortion and non-monotonicity late in the week).
+      - 3-9 genuinely live categories: over-dispersed normal with PSI scaled by live off-diagonal pairs
+        ((n_live - 1) / 8 * PSI, matching full-week PSI exactly at n_live = 9)."""
+    from scipy.stats import norm
+    pc_row = np.asarray(pc_row, float)
+    tie_mask = np.zeros(9, bool) if locked_ties is None else np.asarray(locked_ties, bool)
+    locked_t = int(tie_mask.sum())
+    live_mask = (pc_row > 0.02) & (pc_row < 0.98) & ~tie_mask
+    n_live = int(live_mask.sum())
+    non_tie = ~tie_mask
+    if (pc_row[non_tie] <= 1e-4).sum() + (pc_row[non_tie] >= 1.0 - 1e-4).sum() == int(non_tie.sum()):
+        lw = int((pc_row[non_tie] >= 1.0 - 1e-4).sum())
+        ll = int((pc_row[non_tie] <= 1e-4).sum())
+        return 1.0 if lw > ll else (0.0 if lw < ll else 0.5)
+    if n_live <= 2:
+        dist = np.array([1.0])
+        for p in pc_row[non_tie]:
+            dist = np.concatenate([dist * (1.0 - p), [0.0]]) + np.concatenate([[0.0], dist * p])
+        target2 = 9 - locked_t
+        prob = 0.0
+        for u, pr in enumerate(dist):
+            w2 = 2 * u
+            if w2 > target2:
+                prob += pr
+            elif w2 == target2:
+                prob += 0.5 * pr
+        return float(prob)
+    mu = 0.5 * locked_t + pc_row[non_tie].sum()
+    psi_eff = PSI * ((n_live - 1) / 8.0)
+    var = (pc_row[non_tie] * (1.0 - pc_row[non_tie])).sum() * (1.0 + psi_eff)
+    return float(1.0 - norm.cdf((4.5 - mu) / np.sqrt(max(var, 1e-9))))
+
+
+def win_week(pc, locked_ties=None):
+    """P(win more categories than opponent) from category chances [..., 9]: a float for one matchup, an array for a
+    batch. L3/L4: exact on locked/1-2-swing-category endings, over-dispersed normal scaled smoothly to PSI on full
+    weeks; L1b: independent Poisson-binomial."""
+    pc = np.asarray(pc, float)
     if MODEL not in ("L3", "L4"):
         p = M.Evaluator.matchup_win(pc)
-    else:
-        from scipy.stats import norm
-        mu, var = pc.sum(-1), (pc * (1 - pc)).sum(-1) * (1 + PSI)
-        p = 1 - norm.cdf((4.5 - mu) / np.sqrt(np.maximum(var, 1e-9)))
-    return float(p) if np.ndim(p) == 0 else p
+        return float(p) if np.ndim(p) == 0 else p
+    if pc.ndim == 1:
+        lt = locked_ties
+        if lt is None:
+            is_half = np.isclose(pc, 0.5, atol=1e-6)
+            is_ext = (pc <= 1e-4) | (pc >= 1.0 - 1e-4)
+            if is_half.any() and (is_ext | is_half).all():
+                lt = is_half
+        return _win_week_one(pc, lt)
+    orig = pc.shape[:-1]
+    flat = pc.reshape(-1, 9)
+    lt_flat = None if locked_ties is None else np.asarray(locked_ties, bool).reshape(-1, 9)
+    out = np.empty(len(flat), float)
+    for i in range(len(flat)):
+        row = flat[i]
+        lt = None if lt_flat is None else lt_flat[i]
+        if lt is None:
+            is_half = np.isclose(row, 0.5, atol=1e-6)
+            is_ext = (row <= 1e-4) | (row >= 1.0 - 1e-4)
+            if is_half.any() and (is_ext | is_half).all():
+                lt = is_half
+        out[i] = _win_week_one(row, lt)
+    return out.reshape(orig)
 
 
 def day_schedule(season, period, today=None, today_frac=None):
     """Remaining days of the matchup period: [(date, weight per player)]; weight = share of that day's game
     still to play (today: from the live scoreboard, or 1 if not started and no box score; later days: 1)."""
     today = I.game_day() if today is None else today
-    _, end = period_dates(season, period)
+    start, end = period_dates(season, period)
+    lo = max(today, start)
     sch = pd.read_csv(M.DATA / "schedule_2027.csv", parse_dates=["date"])
-    rem = sch[(sch.date >= today) & (sch.date <= end)]
+    rem = sch[(sch.date >= lo) & (sch.date <= end)]
     team = season.df["pro_team_id"].to_numpy()
     out = []
     done = set()
     if today_frac is None:                         # no clocks: a box score today means the game is over
         g = I.gamelogs()
         sp = sch.loc[sch.date == today, "scoring_period"].unique()
-        done = set(g.loc[g.scoring_period.isin(sp), "id"]) if len(g) else set()
+        done = set(g.loc[g.scoring_period.isin(sp), "id"]) if (g is not None and len(g)) else set()
     ids = season.df["id"].to_numpy()
     for d, day in rem.groupby("date"):
         w = np.isin(team, day["pro_team_id"].to_numpy()).astype(float)
@@ -162,13 +220,19 @@ def apply_context(mu, var, f, shift, x):
     m, v = mu * f, var * f
     m[:, M.SK["fgx"]] = base[:, M.SK["fgx"]] * f[:, M.SK["fga"]] + m[:, M.SK["fga"]] * shift
     m[:, M.SK["ftx"]] = base[:, M.SK["ftx"]] * f[:, M.SK["fta"]]
+    v[:, M.SK["fgx"]] = var[:, M.SK["fgx"]] * f[:, M.SK["fga"]]
+    v[:, M.SK["ftx"]] = var[:, M.SK["ftx"]] * f[:, M.SK["fta"]]
     pre = m.copy()
     for s in CTX_STATS:
         up = 1 + ABS_BETA[s] * x
         m[:, M.SK[s]] *= up
         v[:, M.SK[s]] *= up
-    m[:, M.SK["fgx"]] = pre[:, M.SK["fgx"]] * (1 + ABS_BETA["fga"] * x)
-    m[:, M.SK["ftx"]] = pre[:, M.SK["ftx"]] * (1 + ABS_BETA["fta"] * x)
+    up_fg = 1 + ABS_BETA["fga"] * x
+    up_ft = 1 + ABS_BETA["fta"] * x
+    m[:, M.SK["fgx"]] = pre[:, M.SK["fgx"]] * up_fg
+    m[:, M.SK["ftx"]] = pre[:, M.SK["ftx"]] * up_ft
+    v[:, M.SK["fgx"]] *= up_fg
+    v[:, M.SK["ftx"]] *= up_ft
     return m, v
 
 
@@ -205,7 +269,7 @@ class Live:
             except Exception:
                 today_frac = None
         self.started = started
-        self.season = I.inseason_season(M.get_season(M.LIVE_SEASON, LIVE_CONFIG["proj"]), self.g)
+        self.season = I.inseason_season(M.get_season(M.LIVE_SEASON, LIVE_CONFIG["proj"]), self.g, lg=self.lg)
         self.B = I.build(self.season, self.lg, self.g)
         self.period = self.live["period"]
         k = self.B["weeks_left"].index(self.period) if self.period in self.B["weeks_left"] else None
@@ -225,9 +289,10 @@ class Live:
         self.n_rem = remaining_games(self.season, self.g, self.period, today_frac=today_frac)
         self.today_frac, self.started = today_frac, started
         if slots:
-            self._set_slots(slots)
+            base = {e[0]: e[2] for t in self.lg.get("teams", []) for e in t.get("roster", [])}
+            self._set_slots(base, slots)
         if MODEL in ("L2", "L3", "L4"):
-            self._l2_setup()
+            self._l2_setup(rebuild_context=False)
 
     def _set_slots(self, *maps):
         """ESPN lineup slot per model player (-1 = not rostered); later maps override earlier ones."""
@@ -244,26 +309,32 @@ class Live:
         self._cache, self._daily = {}, {}
 
     # ---------------- L2: near-term availability + daily lineup cap
-    def _l2_setup(self):
+    def _l2_setup(self, rebuild_context=True):
         import research_lineup as RL
         av = I.AVAIL
         self.p11, self.S = RHO, np.asarray(av["survival"])
-        self.days = day_schedule(self.season, self.period, today_frac=self.today_frac)
+        self.today = I.game_day()
+        self.days = day_schedule(self.season, self.period, today=self.today, today_frac=self.today_frac)
         df = self.season.df
         self.elig = np.array([[RL.eligible(e, sl) for sl in RL.SLOTS] for e in df["elig"].to_numpy()], float)
         self.val, _ = M.static_value(df)
         self.m_now = np.asarray(self.B["info"]["m"])
         self.rest = np.asarray(self.B["info"].get("rest", np.zeros(len(df), bool)))    # S3: sits today's game
+        st_map = self.B["info"].get("status") or {}
+        self.out_today = np.array([st_map.get(i, "") in I.OUT_STATUSES for i in range(len(df))], bool)
+        self.dtd_today = np.array([st_map.get(i, "") == "DAY_TO_DAY" for i in range(len(df))], bool)
         self.share = df["avail"].to_numpy()
         self._cache, self._daily = {}, {}
-        today = I.game_day()                        # K1: players whose game today has started
+        today = self.today                          # K1: players whose game today has started
         self.lock_day = today if self.started is not None and self.days and self.days[0][0] == today else None
         self.lock_started = np.isin(df["pro_team_id"].to_numpy(), list(self.started or ()))
-        if MODEL == "L4":
+        if MODEL == "L4" and (rebuild_context or not hasattr(self, "opp_fac")):
             self._context_setup()
 
     def _context_setup(self):
-        """C1 opponent factors from this season's box scores before today; C3 absent-teammate minutes by NBA team."""
+        """C1 opponent factors from this season's box scores before today; C3 absent-teammate minutes by NBA team
+        (excluding each player's own absent minutes so absent players never self-boost)."""
+        import waiver
         df, g = self.season.df, self.g
         today = I.game_day()
         sch = pd.read_csv(M.DATA / "schedule_2027.csv", parse_dates=["date"])
@@ -271,14 +342,36 @@ class Live:
         pair = pair[pair.pro_team_id != pair.pro_team_id_o]
         opp_sp = {(int(t), int(sp)): int(o) for t, sp, o in pair[["pro_team_id", "scoring_period", "pro_team_id_o"]].values}
         self.opp_day = {(int(t), d): int(o) for t, d, o in pair[["pro_team_id", "date", "pro_team_id_o"]].values}
+        sched_sets = {int(t): set(x.tolist()) for t, x in sch[sch.date < today].groupby("pro_team_id")["scoring_period"]}
         games = sch[sch.date < today].groupby("pro_team_id").size()
-        idx = {int(i): k for k, i in enumerate(df["id"])}
+        u1 = df["u1"].to_numpy(bool) if "u1" in df else np.zeros(len(df), bool)   # U1 rows feed neither C1 nor C3
+        idx = {int(i): k for k, i in enumerate(df["id"]) if not u1[k]}
         team = df["pro_team_id"].to_numpy()
+        pre_team = {}
+        if len(g):
+            for pid, rows in g.groupby("id"):
+                k = idx.get(int(pid))
+                if k is None:
+                    continue
+                cur_tm = int(team[k])
+                days = sorted(int(sp) for sp in rows["scoring_period"].unique())
+                if not set(days).issubset(sched_sets.get(cur_tm, set())):
+                    cut_i = waiver.first_post_trade(days, sched_sets)
+                    if cut_i > 0:
+                        pre_days = set(days[:cut_i])
+                        old_tm = max(sched_sets, key=lambda t: len(pre_days & sched_sets[t]))
+                        pre_team[int(pid)] = (days[cut_i], old_tm)
         X = df[M.STATK].to_numpy(float)
         act, exp = {}, {}
         for r in g.itertuples(index=False) if len(g) else ():
             k = idx.get(int(r.id))
-            o = None if k is None else opp_sp.get((int(team[k]), int(r.scoring_period)))
+            if k is None:
+                continue
+            sp = int(r.scoring_period)
+            tm_use = int(team[k])
+            if int(r.id) in pre_team and sp < pre_team[int(r.id)][0]:
+                tm_use = pre_team[int(r.id)][1]
+            o = opp_sp.get((tm_use, sp))
             if o is None:
                 continue
             row = known_totals({s: getattr(r, s) for s in ("fga", "fta", "tpm", "reb", "ast", "stl", "blk", "tov", "pts",
@@ -288,11 +381,32 @@ class Live:
         absent = np.asarray(self.B["info"]["absent"])
         mins = g.groupby("id")["min"].mean() if len(g) else pd.Series(dtype=float)
         x = {}
-        for k in np.where(absent)[0]:              # A1 absent, has played this season, projected >= 10 minutes
+        own_x = np.zeros(len(df), float)
+        for k in np.where(absent & ~u1)[0]:        # A1 absent, has played this season, projected >= 10 minutes
             pid = int(df["id"].iloc[k])
             if pid in mins.index and df["espn_min"].iloc[k] >= 10:
-                x[int(team[k])] = x.get(int(team[k]), 0.0) + mins[pid] / 240
-        self.abs_x = np.array([x.get(int(t), 0.0) for t in team])
+                val_x = float(mins[pid]) / 240.0
+                x[int(team[k])] = x.get(int(team[k]), 0.0) + val_x
+                own_x[k] = val_x
+        self.abs_x = np.maximum(np.array([x.get(int(t), 0.0) for t in team]) - own_x, 0.0)
+
+    @staticmethod
+    def _can_start_all(el):
+        """True iff every row of binary eligibility matrix `el` can simultaneously fit into distinct columns."""
+        from scipy.optimize import linear_sum_assignment
+        n, m = el.shape
+        if n == 0:
+            return True
+        if n > m or not el.any(1).all():
+            return False
+        a_, b_ = linear_sum_assignment(-el)
+        return int(el[a_, b_].sum()) == n
+
+    @staticmethod
+    def _pos_weights(vals):
+        """Shift player values strictly positive so linear_sum_assignment never prefers an ineligible 0 slot."""
+        v = np.asarray(vals, float)
+        return (v - v.min()) + 1.0 if len(v) else v
 
     def expected_starts(self, roster, late=()):
         """Per player: expected counted games (starts) left this week, and their Bernoulli variance."""
@@ -305,16 +419,30 @@ class Live:
         daily = []
         j = np.zeros(len(r), int)
         rng = np.random.default_rng(11)
+        today = getattr(self, "today", self.days[0][0] if self.days else I.game_day())
+        out_today = getattr(self, "out_today", np.zeros(len(self.season.df), bool))
+        dtd_today = getattr(self, "dtd_today", np.zeros(len(self.season.df), bool))
         for k, (d, w) in enumerate(self.days):
-            wr = w[r].copy()
-            if k == 0:
-                wr[np.isin(r, list(late)) | self.rest[r]] = 0.0
+            wr_raw = w[r].copy()
+            wr = wr_raw.copy()
+            is_today = (k == 0 and d == today)
+            if is_today:
+                wr[np.isin(r, list(late)) | self.rest[r] | out_today[r]] = 0.0
+                # Advance team-game step j for already-finished games today (for injured players)
+                # without advancing for S3 rest nights (where next game stays j = 1).
+                if getattr(self, "lock_started", None) is not None:
+                    finished_inj = (wr_raw == 0) & self.lock_started[r] & (self.m_now[r] > 0) & ~self.rest[r]
+                    j[finished_inj] += 1
             on = np.where(wr > 0)[0]
             if not len(on):
                 continue
             j[on] += 1
             p = near_term_p(self.share[r[on]], self.m_now[r[on]], j[on], self.p11, self.S)
-            fast = len(on) <= 10 and self.elig[r[on]].any(1).all()
+            if is_today:
+                dtd_mask = dtd_today[r[on]] & (self.m_now[r[on]] == 0)
+                if dtd_mask.any():
+                    p = np.where(dtd_mask, p * 0.55, p)
+            fast = self._can_start_all(self.elig[r[on]])
             st = self.lock_started[r] if self.locks and k == 0 and d == self.lock_day else None
             if st is not None and st.any():
                 if not fast:                            # draw what L4 would, so later days see the same numbers
@@ -328,7 +456,7 @@ class Live:
                     pl = on[dr]
                     if not len(pl):
                         continue
-                    Wt = self.elig[r[pl]] * (10 + self.val[r[pl]][:, None])
+                    Wt = self.elig[r[pl]] * self._pos_weights(self.val[r[pl]])[:, None]
                     a_, b_ = linear_sum_assignment(-Wt)
                     started = set(r[pl][a_][self.elig[r[pl]][a_, b_] > 0])
                     es += np.array([r[x] in started for x in on])
@@ -358,7 +486,7 @@ class Live:
         if not len(pool) or not cols:
             return es
         el = self.elig[r[on[pool]]][:, cols]
-        if len(pool) <= len(cols) and el.any(1).all():
+        if self._can_start_all(el):
             es[pool] = p[pool]
             return es
         acc = np.zeros(len(pool))
@@ -366,7 +494,8 @@ class Live:
             pl = np.where(dr)[0]
             if not len(pl):
                 continue
-            a_, b_ = linear_sum_assignment(-(el[pl] * (10 + self.val[r[on[pool[pl]]]][:, None])))
+            Wt = el[pl] * self._pos_weights(self.val[r[on[pool[pl]]]])[:, None]
+            a_, b_ = linear_sum_assignment(-Wt)
             acc[pl[a_][el[pl][a_, b_] > 0]] += 1
         es[pool] = acc / MC_CAP
         return es
@@ -470,27 +599,29 @@ def show(lv):
 
     me_slot, op_slot = lv.slot[MY_TEAM], lv.slot[opp]
     g_me, g_op = int(round(lv.games_left(MY_TEAM))), int(round(lv.games_left(opp)))
-    lines = [f"# Live — matchup {lv.period} vs {names[opp]} ({date.today()})", "",
+    today_str = I.game_day().strftime("%Y-%m-%d")
+    lines = [f"# Live — matchup {lv.period} vs {names[opp]} ({today_str})", "",
              f"**Chance to win the week: {pw:.0%}**. Expected games left: you {g_me}, them {g_op}.", "",
              "| Category | You now | Them now | Projected final (you / them) | P(you win) | |", "|---|---|---|---|---|---|"]
     for i, c in enumerate(M.CATS):
         tag = "locked" if pc[i] > 0.97 else "lost" if pc[i] < 0.03 else "swing" if 0.25 <= pc[i] <= 0.75 else ""
         lines.append(f"| {c} | {fmt(kn_me, c)} | {fmt(kn_op, c)} | {fmt(mA, c)} / {fmt(mB, c)} | {pc[i]:.0%} | {tag} |")
-    # streaming: adds from tomorrow, drop one of our three lowest-value players (position limits respected)
     df = lv.season.df
-    val, _ = M.static_value(df)
+    val = lv.B.get("val_eff", M.static_value(df)[0])
     rost = lv.B["rost"]
-    mine_p = [p for p in rost[me_slot] if p >= 0]
+    ir_me = [p for p in lv.B["ir"][me_slot] if p >= 0]
+    undrop = set(lv.lg.get("undroppable") or [])
+    mine_p = [p for p in rost[me_slot] if p >= 0 and int(df["id"].iloc[p]) not in undrop]
     drops = sorted(mine_p, key=lambda p: val[p])[:3]
     rostered = {e[0] for t in lv.lg["teams"] for e in t["roster"]}
-    fa = [p for p in np.argsort(-val)[:250] if int(df["id"][p]) not in rostered and lv.n_tmr[p] > 0][:60]
+    fa = [p for p in np.argsort(-val)[:250] if int(df["id"].iloc[p]) not in rostered and lv.n_tmr[p] > 0][:60]
     limits = lv.lg.get("position_limits") or {"C": 4}
     out = []
     for a_ in fa:
         for d_ in drops:
             r2 = rost.copy()
             r2[me_slot] = np.where(r2[me_slot] == d_, a_, r2[me_slot])
-            pos = list(df["pos"].to_numpy()[[p for p in r2[me_slot] if p >= 0]])
+            pos = list(df["pos"].to_numpy()[[p for p in r2[me_slot] if p >= 0] + ir_me])
             if any(pos.count(k) > v for k, v in limits.items()):
                 continue
             n_save = lv.n_rem.copy()
@@ -499,37 +630,28 @@ def show(lv):
             _, pw2, _, _ = lv.matchup(mine["home"], mine["away"], r2)
             lv.n_rem, lv.late = n_save, ()
             pw2 = pw2 if home else 1 - pw2
-            out.append((pw2 - pw, df.name[a_], df.name[d_], int(lv.n_tmr[a_]), int(lv.n_rem[d_])))
+            out.append((pw2 - pw, int(a_), int(d_), df.name[a_], df.name[d_], int(lv.n_tmr[a_]), int(lv.n_rem[d_])))
     out.sort(reverse=True)
     lines += ["", "## Streaming this week (adds play from tomorrow)", ""]
     good = [o for o in out if o[0] > 0.01][:6]
     if good:
-        # season cost: the dropped player is gone for good (paired season simulation, weekly.py)
         import weekly as W
         cx = W.Ctx()
         lines += ["| Add | Drop | Δ P(win week) | Games left (add / drop) | Δ season $ | Verdict |", "|---|---|---|---|---|---|"]
-        for dp, a, d, ga, gd in good:
-            ai, di = df.index[df.name == a][0], df.index[df.name == d][0]
+        for dp, ai, di, a, d, ga, gd in good:
             r2 = cx.rost.copy()
             r2[cx.me][r2[cx.me] == di] = ai
-            base_w0 = cx.week0
-            n_save = lv.n_rem.copy()
-            lv.n_rem[ai] = lv.n_tmr[ai]
-            lv.late = (ai,)
-            cx.week0 = lv.week0_pc(cx.pairs[0], r2)          # this week's live odds with the stream
-            lv.n_rem, lv.late = n_save, ()
-            res = cx.delta(r2, [cx.me])[cx.me]
-            cx.week0 = base_w0
-            verdict = "do it" if res["dE$"] > -2 * res["se"] else "not worth it"
+            res = cx.delta(r2, [cx.me], late=(ai,))[cx.me]
+            verdict = "do it" if (res["dE$"] > 0 and res["dE$"] > 0.5 * res["se"]) else ("marginal" if res["dE$"] > 0 else "not worth it")
             lines.append(f"| {a} | {d} | {dp:+.1%} | {ga} / {gd} | {res['dE$']:+.2f} ± {res['se']:.2f} | {verdict} |")
         lines.append("")
-        lines.append("_Δ season $ already includes this week's gain: a stream is worth it only if the season total doesn't drop._")
+        lines.append("_Δ season $ already includes this week's gain: a stream is worth it only if the season total rises._")
     else:
         lines.append("No add raises this week's win chance by more than 1 point.")
     lines += ["", "_Swing = 25-75%: where streaming and lineup choices matter. Locked / lost = above 97% / below 3%._"]
     rep = "\n".join(lines)
     (M.DATA / "weekly").mkdir(exist_ok=True)
-    (M.DATA / "weekly" / f"live_{date.today()}.md").write_text(rep)
+    (M.DATA / "weekly" / f"live_{today_str}.md").write_text(rep)
     print(rep)
 
 

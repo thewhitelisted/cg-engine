@@ -128,7 +128,16 @@ def _places_model(mS, vS, rng, K, pairs=None, tot0=None, per_week=False, detail=
         if week0_pc is not None:                     # the week in progress: live category odds (live.py)
             pc[:, 0] = np.asarray(week0_pc)[None]
         m = np.broadcast_to(pc.sum(-1)[:, None], (R, K) + a0.shape)
-        v = np.broadcast_to((pc * (1 - pc)).sum(-1)[:, None], (R, K) + a0.shape)
+        cvar = (pc * (1 - pc)).sum(-1)
+        if week0_pc is not None:
+            # Keep week 0 calibrated with live.py's PSI overdispersion (scaled by uncertain off-diagonal pairs)
+            import live as LV
+            w0 = np.asarray(week0_pc, float)
+            unc = (w0 > 1e-4) & (w0 < 1.0 - 1e-4)
+            n_unc = unc.sum(-1)
+            psi_eff = np.where(n_unc >= 3, LV.PSI * ((n_unc - 1) / 8.0), 0.0)
+            cvar[:, 0] = ((w0 * (1.0 - w0)) * unc).sum(-1)[None] * (1.0 + psi_eff)[None]
+        v = np.broadcast_to(cvar[:, None], (R, K) + a0.shape)
         a = np.broadcast_to(a0[None, None], m.shape)
         b = np.broadcast_to(b0[None, None], m.shape)
     else:
@@ -205,11 +214,21 @@ def _seed(pts, hh, mt, flip):
     for s in range(flip.shape[1]):
         top = np.where(left, p2, np.iinfo(np.int64).min).max(1, keepdims=True)
         tied = left & (p2 == top)
-        pair = tied[:, :, None] & tied[:, None, :] & off
-        h = np.where(pair, hh, 0).sum(-1)                                          # within the tied group
-        lo, hi = np.where(pair, mt, np.iinfo(np.int16).max).min(-1), np.where(pair, mt, -1).max(-1)
-        even = ((lo == hi) | ~pair.any(-1)).all(-1, keepdims=True)                # equal meetings (mt is symmetric)
-        key = np.where(tied, np.where(even, h, 0) + flip[:, s], -np.inf)
+        # Recursively narrow tied groups by H2H among currently tied teams (handles 4+ way ties cleanly)
+        for _ in range(3):
+            if (tied.sum(1) <= 1).all():
+                break
+            pair = tied[:, :, None] & tied[:, None, :] & off
+            h = np.where(pair, hh, 0).sum(-1)                                          # within the tied group
+            lo, hi = np.where(pair, mt, np.iinfo(np.int16).max).min(-1), np.where(pair, mt, -1).max(-1)
+            even = ((lo == hi) | ~pair.any(-1)).all(-1, keepdims=True)                # equal meetings (mt is symmetric)
+            h_eff = np.where(tied & even, h, np.iinfo(np.int64).min)
+            h_max = np.where(tied, np.where(even, h, 0), np.iinfo(np.int64).min).max(1, keepdims=True)
+            next_tied = tied & (~even | (h == h_max))
+            if np.array_equal(next_tied, tied):
+                break
+            tied = next_tied
+        key = np.where(tied, flip[:, s], -np.inf)
         pick = key.argmax(1)
         seeds[:, s] = pick
         left[rows, pick] = False
@@ -249,8 +268,13 @@ def p_champ_real(cats: np.ndarray, reg_idx, po_idx, me: int, rng, K: int = 500) 
     cb = cats[wk[..., None], b, a]
     tot = np.zeros((K, T))
     kk = np.broadcast_to(np.arange(K)[:, None, None], a.shape)
-    np.add.at(tot, (kk, a), ca)
-    np.add.at(tot, (kk, b), cb)
+    if STANDINGS == "categories":
+        np.add.at(tot, (kk, a), ca)
+        np.add.at(tot, (kk, b), cb)
+    else:
+        wa = (ca > cb).astype(float) + 0.5 * (ca == cb)
+        np.add.at(tot, (kk, a), wa)
+        np.add.at(tot, (kk, b), 1.0 - wa)
     seeds = np.argsort(-(tot + 1e-6 * rng.random(tot.shape)), axis=-1)[:, :N_PLAYOFF]
 
     def game(x, y, rnd):

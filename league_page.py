@@ -106,8 +106,8 @@ def all_play(lg):
     actual = {str(t["id"]): t.get("record") or [0, 0, 0] for t in lg["teams"]}
     rows = []
     for tid, r in rec.items():
-        n = r["cw"] + r["cl"] + r["ct"]
-        ap = (r["cw"] + 0.5 * r["ct"]) / n if n else 0.0
+        mn = r["mw"] + r["ml"] + r["mt"]
+        ap = (r["mw"] + 0.5 * r["mt"]) / mn if mn else 0.0
         w, l, t = actual[tid]
         an = w + l + t
         act = (w + 0.5 * t) / an if an else 0.0
@@ -265,8 +265,8 @@ def record_trend(history, period, games, now):
 
 
 def attach_trend(games, tr, now):
-    """Per matchup: the odds path this week and the change since the last update before today."""
-    today = now.strftime("%Y-%m-%d")
+    """Per matchup: the odds path this week and the change since the last update before today (ET game day)."""
+    today = I.game_day(now).strftime("%Y-%m-%d")
     base = next((snap for ts, snap in reversed(tr) if ts[:10] < today), None)
     for g in games:
         g["trend"] = [[ts, snap[g["key"]]] for ts, snap in tr if g["key"] in snap]
@@ -304,7 +304,7 @@ def playing_today(lg, sb, now):
             label, order = when(state, detail)
             first, _, last = name.partition(" ")
             ps.append({"name": f"{first[0]}. {last}" if last else name, "when": label, "order": order,
-                       "bench": slot == BENCH_SLOT, "out": inj in ("OUT", "SUSPENSION")})
+                       "bench": slot == BENCH_SLOT, "out": inj in I.OUT_STATUSES})
         ps.sort(key=lambda x: (x["order"], x["name"]))
         rows.append({"team": t["name"], "n": len(ps), "lineup": sum(not p["bench"] and not p["out"] for p in ps),
                      "players": ps})
@@ -1035,7 +1035,7 @@ if __name__ == "__main__":
     import live_server as S
     lv = LV.Live()
     try:
-        sb = S.scoreboard(datetime.now(ET))
+        sb = S.scoreboard(I.game_day())
     except Exception:
         sb = None
     try:

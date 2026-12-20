@@ -88,10 +88,12 @@ class Draft:
         n_left = M.ROSTER - len(my_players)
         avail = self.available()
         avail[[p for p in my_players if p >= 0]] = False
-        fut = self.my_next_picks(len(self.picks) + 1)[:n_left] if n_left else []
+        start_pick = len(self.picks) if len(my_players) == len(self.roster(self.me)) else len(self.picks) + 1
+        fut = self.my_next_picks(start_pick)[:n_left] if n_left else []
         cand = np.where(avail)[0]
         cand = cand[np.argsort(self.mkt[cand])]
-        filler = [cand[min(max(k - len(self.picks), 0), len(cand) - 1)] for k in fut]
+        offset = start_pick
+        filler = [cand[min(max(k - offset, 0), len(cand) - 1)] for k in fut]
         team = np.array(list(my_players) + filler + [-1] * (n_left - len(filler)))[None]
         mA, vA = ev.team_stats(team)
         mB = ev.wmu[self.avg_pool].mean(0) * M.ROSTER

@@ -30,39 +30,40 @@ def main(my_team_id=13, proj=None, out_name="dashboard.json"):
     truth = ev.draw_truth(R, np.random.default_rng(SEED))
     RR = np.broadcast_to(rost[None], (R, 12, M.ROSTER)).copy()
     mS, vS = ev.truth_team_stats(truth, RR)                                    # [R, T, 4, S] typical week
-    pc = M.Evaluator.cat_probs(mS[:, :, None, 0], vS[:, :, None, 0], mS[:, None, :, 0], vS[:, None, :, 0])
-    pc = pc.mean(0)                                                            # [T, T, 9]
+    pc_all = M.Evaluator.cat_probs(mS[:, :, None, 0], vS[:, :, None, 0], mS[:, None, :, 0], vS[:, None, :, 0])
+    pc = pc_all.mean(0)                                                        # [T, T, 9]
     off = ~np.eye(12, dtype=bool)
     cat_vs_league = np.stack([pc[t][off[t]].mean(0) for t in range(12)])      # [T, 9]
-    pw = M.Evaluator.matchup_win(pc)                                           # [T, T]
+    pw = M.Evaluator.matchup_win(pc_all).mean(0)                               # [T, T] (avoid Jensen bias)
     np.fill_diagonal(pw, np.nan)
     pcp = M.Evaluator.cat_probs(mS[:, :, None, 1:], vS[:, :, None, 1:], mS[:, None, :, 1:], vS[:, None, :, 1:])
-    pwp = M.Evaluator.matchup_win(pcp.mean(0))                                 # [T, T, 3] playoff weeks
+    pwp = M.Evaluator.matchup_win(pcp).mean(0)                                 # [T, T, 3] playoff weeks
     po_win = np.array([pwp[t][off[t]].mean() for t in range(12)])
     g = season.games_matrix                                                    # [P, 4]
-    po_games = np.array([g[rost[t][rost[t] >= 0], 1:].sum() for t in range(12)])
+    fr = I.full(rost, B["ir"])
+    po_games = np.array([B["Geff"][fr[t][fr[t] >= 0], -3:].sum() for t in range(12)])
     slot = {tid: s for s, tid in enumerate(tids)}
     pairs, tot0, _, sched = I.state(lg, tids)
     done = set(lg.get("completed_weeks", []))
     weeks_left = B["weeks_left"]
-    FR = np.broadcast_to(I.full(rost, B["ir"])[None], (R, 12, M.ROSTER + I.N_IR)).copy()
-    mW, vW = ev.truth_team_stats(truth, FR, g=B["Geff"])      # each matchup's own games x availability
+    FR = np.broadcast_to(fr[None], (R, 12, M.ROSTER + I.N_IR)).copy()
+    mW, vW = ev.truth_team_stats(truth, FR, waivers=False, g=B["Geff"])       # each matchup's own games x availability
     import live as LV
-    week0 = LV.week0_for(pairs, weeks_left) if proj == LIVE_CONFIG["proj"] else None
+    week0 = LV.week0_for(pairs, weeks_left)
     out = L.season_outcomes(mW, vW, np.random.default_rng(SEED + 1), K=K, pairs=pairs, tot0=tot0, per_week=True,
                             week0_pc=week0, h2h0=B["h2h0"])
     week_p = {}                                          # (period, team slot) -> P(win that matchup, its own games)
     for k, (wkid, pr) in enumerate(zip(weeks_left, pairs)):
         for h, a_ in pr:
-            pcw = M.Evaluator.cat_probs(mW[:, h, k], vW[:, h, k], mW[:, a_, k], vW[:, a_, k]).mean(0)
-            ph = float(M.Evaluator.matchup_win(pcw))
+            pcw_r = M.Evaluator.cat_probs(mW[:, h, k], vW[:, h, k], mW[:, a_, k], vW[:, a_, k])
+            ph = float(M.Evaluator.matchup_win(pcw_r).mean())
             week_p[(wkid, h)], week_p[(wkid, a_)] = ph, 1 - ph
-    if week0 is not None:                                # the week in progress: live odds (live.py, model L3)
+    if week0 is not None:                                # the week in progress: live odds (live.py, model L3/L4)
         for (h, a_), pcw in zip(pairs[0], week0):
             ph = LV.win_week(np.asarray(pcw))
             week_p[(weeks_left[0], h)], week_p[(weeks_left[0], a_)] = ph, 1 - ph
     Gp = B["Geff"]
-    team_games = {(wkid, t): int(round(Gp[rost[t][rost[t] >= 0], k].sum())) for k, wkid in enumerate(weeks_left) for t in range(12)}
+    team_games = {(wkid, t): int(round(Gp[fr[t][fr[t] >= 0], k].sum())) for k, wkid in enumerate(weeks_left) for t in range(12)}
     wk = mS[:, :, 0].mean(0)                                                   # [T, S] avg regular week
     totals = {lab: wk[:, M.SK[k]] for k, lab in STAT_LABEL.items()}
     totals["FG%"] = wk[:, M.SK["fgx"]] / wk[:, M.SK["fga"]] + M.LG_FG
